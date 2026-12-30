@@ -254,10 +254,11 @@ static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
             return 0ULL;
         }
     }
-    /* Never sleep if host input or serial RX is waiting */
+    /* Never sleep if host input, serial RX, or network RX is waiting */
     if (g && g->sh &&
         (__atomic_load_n(&g->sh->input_pending, __ATOMIC_ACQUIRE) != 0u ||
-         __atomic_load_n(&g->sh->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u)) {
+         __atomic_load_n(&g->sh->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u ||
+         __atomic_load_n(&g->sh->net_rx_pending, __ATOMIC_ACQUIRE) != 0u)) {
         return 0ULL;
     }
     /* Never sleep while an AHCI deferred completion (40 us) is pending */
@@ -390,8 +391,12 @@ static CSM_BOOL hyp_net_tx(void *ctx, const CSM_U8 *frame, CSM_U32 len) {
 }
 
 static CSM_U32 hyp_net_rx(void *ctx, CSM_U8 *out_frame, CSM_U32 max_len) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
     if (!out_frame || max_len == 0u) {
+        return 0u;
+    }
+    if (g && g->sh &&
+        __atomic_load_n(&g->sh->net_rx_pending, __ATOMIC_ACQUIRE) == 0u) {
         return 0u;
     }
     return (CSM_U32)brick_hvc(BRICK_HVC_NET_RX, (uint64_t)(uintptr_t)out_frame,

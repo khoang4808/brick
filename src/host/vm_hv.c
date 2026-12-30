@@ -522,7 +522,8 @@ static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
                 bool has_pending_io =
                     (vm->shared &&
                      (__atomic_load_n(&vm->shared->input_pending, __ATOMIC_ACQUIRE) != 0u ||
-                      __atomic_load_n(&vm->shared->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u));
+                      __atomic_load_n(&vm->shared->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u ||
+                      __atomic_load_n(&vm->shared->net_rx_pending, __ATOMIC_ACQUIRE) != 0u));
                 if (!has_pending_io &&
                     !atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
                     struct timespec rel;
@@ -724,6 +725,9 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     sh->disable_usb       = 0u;
     sh->disable_ide       = disable_ide ? 1u : 0u;
     brick_input_bind_shared(&vm->input, &sh->input_pending, &sh->serial_rx_pending);
+    if (vm->net) {
+        brick_net_bind_vm(vm->net, vm, &sh->net_rx_pending);
+    }
 
     vm->boot_mach_time = mach_absolute_time();
     return vm;
@@ -866,6 +870,7 @@ void brick_vm_destroy(brick_vm_t *vm) {
     if (!vm) {
         return;
     }
+    brick_net_bind_vm(vm->net, NULL, NULL);
     brick_audio_destroy(vm->audio);
     vm->audio = NULL;
     brick_net_destroy(vm->net);

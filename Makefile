@@ -27,12 +27,15 @@ GUEST_CFLAGS := --target=aarch64-none-elf -march=armv8.4-a \
 
 GUEST_ASFLAGS := --target=aarch64-none-elf -march=armv8.4-a -g -Iinclude
 
+SLIRP_CFLAGS   := $(shell pkg-config --exists slirp 2>/dev/null && printf '%s ' -DBRICK_HAVE_SLIRP && pkg-config --cflags slirp)
+SLIRP_LIBS     := $(shell pkg-config --exists slirp 2>/dev/null && pkg-config --libs slirp)
+
 HOST_CFLAGS    := -std=c11 -mmacosx-version-min=26.0 -O2 -g -MMD -MP -Wall -Wextra -Wno-unused-parameter \
-                  -Iinclude -Isrc/host
+                  -Iinclude -Isrc/host $(SLIRP_CFLAGS)
 HOST_OBJCFLAGS := -mmacosx-version-min=26.0 -O2 -g -MMD -MP -Wall -Wextra -Wno-unused-parameter \
                   -Iinclude -Isrc/host
 HOST_LDFLAGS   := -mmacosx-version-min=26.0 -framework Hypervisor -framework AudioToolbox -framework vmnet \
-                  -framework AppKit -framework Metal -framework QuartzCore -framework Carbon
+                  -framework AppKit -framework Metal -framework QuartzCore -framework Carbon $(SLIRP_LIBS)
 
 CSM_NAMES := \
 	AuroraCsmAcpi.c \

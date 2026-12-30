@@ -138,6 +138,7 @@ void           brick_audio_write_pcm(brick_audio_t *a, const int16_t *samples,
 
 /* net_vmnet.c */
 brick_net_t *brick_net_create(brick_net_mode_t mode, bool verbose);
+void         brick_net_bind_vm(brick_net_t *n, brick_vm_t *vm, uint32_t *rx_pending);
 void         brick_net_destroy(brick_net_t *n);
 bool         brick_net_link_up(const brick_net_t *n);
 void         brick_net_get_mac(const brick_net_t *n, uint8_t mac[6]);
