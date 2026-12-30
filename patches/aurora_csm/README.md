@@ -45,3 +45,31 @@ and patched in lexical order using the patches in this directory, keeping
      `MOVHPS`/`MOVHPD`, `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PCMPEQB/W/D`, `PCMPGTB/W/D`, `PMULLW`,
      `PUNPCKL*/H*`, `PSRLW/D/Q`, `PSRAW/D`, `PSLLW/D/Q`, `PSRLDQ`/`PSLLDQ`, `PSHUFD`, `SHUFPS`,
      and 16-bit `CMOVcc`.
+
+6. **`0006-jit-cross-page-and-hot-scalar-ops.patch`**
+   - Adds non-faulting cross-4 KiB-page straddling instruction fetch and translation in
+     `CsmJitRunBurst`/`JitTranslateBlock` with dual-page SMC (`PageGen2`) and CR3/TLB
+     (`CrossTlbGen`) coherency, eliminating 10–20M/10s interpreter fallbacks on instructions
+     crossing 4 KiB page boundaries.
+   - Adds JIT support for 8/16-bit variable-CL shifts/rotates (`0xD2`/`0xD3`), 16-bit
+     `BT`/`BTS`/`BTR`/`BTC` (`0F A3/AB/B3/BB/BA`), 8/16-bit `[LOCK] CMPXCHG` (`0F B0`/`B1`),
+     `POPCNT` (`F3 0F B8`), `TZCNT`/`LZCNT` (`F3 0F BC`/`BD`), hardware ARMv8.4 `CRC32C`
+     (`F2 0F 38 F0/F1`), `PUSHFQ`/`PUSHFD` (`0x9C`), and multi-byte NOPs including CET
+     `RDSSP`/`ENDBR64` (`0F 18..1F`).
+
+7. **`0007-jit-sse41-fp-minmax-cmp-pack-and-mmx.patch`**
+   - Adds native AArch64 NEON JIT fast paths for hot Windows 11 OOBE/WARP/DWM/DirectWrite
+     SIMD & 64-bit MMX instructions (verified 169/169 bit-exact against the interpreter):
+     - **SSE4.1 / SSSE3**: `PINSRB/W/D/Q`, `PEXTRB/W/D/Q`, `EXTRACTPS`, `PMULDQ`, `PMULLD`,
+       `PMOVZX*`/`PMOVSX*`, `PMIN*`/`PMAX*`, `PSHUFB`, `PABSB/W/D`, `PACKUSDW`, `PCMPEQQ`,
+       `PCMPGTQ`, `PBLENDVB`/`BLENDVPS`/`BLENDVPD`, `BLENDPS`/`BLENDPD`/`PBLENDW`, `PALIGNR`,
+       `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD`, `PTEST`, `MOVNTDQA`.
+     - **SSE1 / SSE2**: exact-NaN `MINPS`/`MAXPS`/`MINPD`/`MAXPD`/`MINSS`/`MAXSS`/`MINSD`/`MAXSD`,
+       all 8 `CMPPS`/`CMPPD`/`CMPSS`/`CMPSD` predicates, `PACKSSWB`/`PACKUSWB`/`PACKSSDW`,
+       `PMADDWD`, `PMULHW`/`PMULHUW`/`PMULUDQ`, `PSADBW`, `PMOVMSKB`, `MOVMSKPS`/`MOVMSKPD`,
+       `PSHUFLW`/`PSHUFHW`, `SHUFPD`, `CVTDQ2PD`, variable-count `PSRL`/`PSRA`/`PSLL`,
+       saturated `PADDUS*`/`PSUBUS*`/`PADDS*`/`PSUBS*`, `PAVGB`/`PAVGW`, `PMINUB`/`PMAXUB`/`PMINSW`/`PMAXSW`.
+     - **64-bit MMX** & `MOV r/m, Sreg` (`0x8C`): `MOVQ`/`MOVD`, `MOVQ2DQ`/`MOVDQ2Q`, `EMMS`,
+       `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PAND/PANDN/POR/PXOR`, `PCMPEQ*/PCMPGT*`, `PUNPCKL*/H*`,
+       `PACK*`, `PMULLW`/`PMULHW`/`PMULHUW`/`PMADDWD`/`PMULUDQ`, `PMIN*`/`PMAX*`, `PAVG*`,
+       `PSHUFW`, `PSHUFB`, `PMOVMSKB`, and immediate/register `PSRL`/`PSRA`/`PSLL`.
