@@ -659,9 +659,10 @@ static void *ui_vm_thread_main(void *arg) {
     const char *cap_str = [_view isCaptured]
                             ? "Captured (Ctrl+Option to release)"
                             : "Click to capture";
-    NSString *title = [NSString stringWithFormat:@"%s — %ux%u | %s%s | %.1f MIPS | %s",
+    NSString *title = [NSString stringWithFormat:@"%s — %ux%u | %uC %s%s | %.1f MIPS | %s",
                        prefix,
                        s.fb_width, s.fb_height,
+                       s.num_vcpus ? s.num_vcpus : 1u,
                        s.tso_active ? "TSO " : "",
                        s.hwmmu_active ? "HWMMU" : "SoftTLB",
                        mips, cap_str];

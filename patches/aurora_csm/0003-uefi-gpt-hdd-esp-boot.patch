@@ -1,0 +1,949 @@
+From 544cc78e31789a1941565877515abd8b70f09ee2 Mon Sep 17 00:00:00 2001
+From: Brick Project <hoang115@purdue.edu>
+Date: Wed, 30 Dec 2026 17:03:33 +0700
+Subject: [PATCH] AuroraCsm: add UEFI GPT + FAT32 ESP HDD boot and GPT
+ partition handles
+
+Allow Class-2 UEFI x64/IA32 boot directly from a GPT-partitioned SATA
+HDD (CSM_DRIVE_HDD), as installed by Windows 11 Setup:
+
+- Parse the primary GPT header and up to 16 partition entries on
+  CSM_DRIVE_HDD; locate and mount the FAT12/16/32 EFI System Partition
+  ({C12A7328-F81F-11D2-BA4B-00A0C93EC93B}) via FatDiskRead().
+- Expose UEFI BlockIo + DiskIo + DevicePath handles for the raw SATA HDD
+  (Sata(1,FFFF,0)) and every GPT partition (HD(PartNum,GPT,PartGuid,...)),
+  fixing the CD-ROM SATA port to Sata(0,FFFF,0) to match ICH9 AHCI.
+- Translate BlockIo and DiskIo read/write requests on GPT partition
+  handles by PartStartLba * 512 with overflow-safe bounds checks so
+  bootmgfw.efi can read BCD and load winload.efi from the NTFS OS volume.
+- Detect and prefer \EFI\Microsoft\Boot\bootmgfw.efi (with fallback to
+  \EFI\BOOT\BOOTX64.EFI) on GPT ESP, and prefer UEFI GPT over Legacy
+  BIOS protective MBR in CSM_BOOT_AUTO when booting from HDD.
+---
+ AuroraCsmCore.c |  47 ++--
+ AuroraCsmUefi.c | 593 +++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 519 insertions(+), 121 deletions(-)
+
+diff --git a/AuroraCsmCore.c b/AuroraCsmCore.c
+index 948283e..d512146 100644
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -434,23 +434,36 @@ CsmMachineInit(CSM_MACHINE *M, const CSM_HOST_OPS *HostOps,
+ 
+       case CSM_BOOT_AUTO:
+       default:
+-        // If user prioritized USB/HDD first, try Legacy BIOS HDD MBR before ISO/UEFI
+-        if ((M->Host.BootDeviceOrder == 2u || M->Host.BootDeviceOrder == 3u) &&
+-            M->Bios.HddSizeBytes >= 512u && CsmBiosPrepareBoot(M)) {
+-          M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
+-          BootOk = CSM_TRUE;
+-        } else if (M->Bios.ElToritoBootLba != 0u && CsmBiosPrepareBoot(M)) {
+-          M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
+-          BootOk = CSM_TRUE;
+-        } else if (HasX64 && CsmUefiPrepareBoot(M, CSM_TRUE)) {
+-          M->ActiveBootMode = CSM_BOOT_UEFI_X64;
+-          BootOk = CSM_TRUE;
+-        } else if (HasIa32 && CsmUefiPrepareBoot(M, CSM_FALSE)) {
+-          M->ActiveBootMode = CSM_BOOT_UEFI_IA32;
+-          BootOk = CSM_TRUE;
+-        } else if (CsmBiosPrepareBoot(M)) {
+-          M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
+-          BootOk = CSM_TRUE;
++        // If user prioritized USB/HDD first (or no CD-ROM is attached), prefer UEFI GPT ESP over
++        // Legacy BIOS protective MBR, then fall back to Legacy BIOS MBR.
++        if ((M->Host.BootDeviceOrder == 2u || M->Host.BootDeviceOrder == 3u ||
++             M->Bios.CdSizeBytes == 0ULL) &&
++            M->Bios.HddSizeBytes >= 512u) {
++          if (HasX64 && CsmUefiPrepareBoot(M, CSM_TRUE)) {
++            M->ActiveBootMode = CSM_BOOT_UEFI_X64;
++            BootOk = CSM_TRUE;
++          } else if (HasIa32 && CsmUefiPrepareBoot(M, CSM_FALSE)) {
++            M->ActiveBootMode = CSM_BOOT_UEFI_IA32;
++            BootOk = CSM_TRUE;
++          } else if (CsmBiosPrepareBoot(M)) {
++            M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
++            BootOk = CSM_TRUE;
++          }
++        }
++        if (!BootOk) {
++          if (M->Bios.ElToritoBootLba != 0u && CsmBiosPrepareBoot(M)) {
++            M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
++            BootOk = CSM_TRUE;
++          } else if (HasX64 && CsmUefiPrepareBoot(M, CSM_TRUE)) {
++            M->ActiveBootMode = CSM_BOOT_UEFI_X64;
++            BootOk = CSM_TRUE;
++          } else if (HasIa32 && CsmUefiPrepareBoot(M, CSM_FALSE)) {
++            M->ActiveBootMode = CSM_BOOT_UEFI_IA32;
++            BootOk = CSM_TRUE;
++          } else if (CsmBiosPrepareBoot(M)) {
++            M->ActiveBootMode = CSM_BOOT_LEGACY_BIOS;
++            BootOk = CSM_TRUE;
++          }
+         }
+         break;
+     }
+diff --git a/AuroraCsmUefi.c b/AuroraCsmUefi.c
+index ec4994a..480e55c 100644
+--- a/AuroraCsmUefi.c
++++ b/AuroraCsmUefi.c
+@@ -205,10 +205,11 @@ static const CSM_GUID gGuidPxeBc         = { 0x03C4E603u, 0xAC28u, 0x11D3u, { 0x
+ // ---------------------------------------------------------------------------
+ // Extended Internal UEFI State (freestanding, zero-malloc)
+ // ---------------------------------------------------------------------------
+-#define CSM_UEFI_MAX_PROTOS     96
++#define CSM_UEFI_MAX_PROTOS     160
+ #define CSM_UEFI_MAX_IMAGES     16
+ #define CSM_UEFI_MAX_VARS       32
+ #define CSM_UEFI_MAX_IMG_DEPTH  8
++#define CSM_UEFI_MAX_HDD_PARTS  16
+ #define CSM_UEFI_GOP_MODES      3
+ 
+ typedef struct {
+@@ -257,6 +258,19 @@ typedef struct {
+   CSM_U8   Data[256];
+ } UEFI_VAR_REC;
+ 
++typedef struct {
++  CSM_U32  PartNum;          // 1-based GPT partition number
++  CSM_U64  StartLba;
++  CSM_U64  NumLbas;
++  CSM_U8   PartGuid[16];     // GPT UniquePartitionGuid
++  CSM_BOOL IsEsp;
++  CSM_U64  HandleGpa;
++  CSM_U64  BlockIoGpa;
++  CSM_U64  BlockIoMediaGpa;
++  CSM_U64  DiskIoGpa;
++  CSM_U64  DpGpa;
++} UEFI_HDD_PART;
++
+ typedef struct {
+   CSM_U64            FwAllocCur;
+   CSM_U64            FwAllocEnd;
+@@ -293,7 +307,12 @@ typedef struct {
+   UEFI_START_FRAME   StartStack[CSM_UEFI_MAX_IMG_DEPTH];
+   CSM_U32            StartDepth;
+   UEFI_VAR_REC       Vars[CSM_UEFI_MAX_VARS];
+-  // FAT BPB cached geometry for El Torito 0xEF image
++  // FAT BPB cached geometry for El Torito 0xEF or GPT HDD ESP image
++  CSM_BOOL           FatOnHdd;
++  CSM_BOOL           HddGptParsed;
++  CSM_U32            HddPartCount;
++  CSM_U32            HddEspPartPlus1;  // 0 = none, 1..HddPartCount = index + 1
++  UEFI_HDD_PART      HddParts[CSM_UEFI_MAX_HDD_PARTS];
+   CSM_U32            FatType;          // 12, 16, or 32
+   CSM_U32            FatBytesPerSec;
+   CSM_U32            FatSecPerClus;
+@@ -876,14 +895,39 @@ IsoRead(CSM_MACHINE *M, CSM_U64 Off, CSM_U32 Len, void *Out)
+   return M->Host.ReadDisk(M->Host.Ctx, CSM_DRIVE_CDROM, Off, Len, Out);
+ }
+ 
+-// --- FAT12 / FAT16 / FAT32 over El Torito 0xEF image ---
+ static CSM_BOOL
+-FatInitFromElTorito(CSM_MACHINE *M)
++HddRead(CSM_MACHINE *M, CSM_U64 Off, CSM_U32 Len, void *Out)
+ {
+-  if (M->Bios.ElToritoEfiLba == 0u) return CSM_FALSE;
+-  CSM_U64 ImgOff = (CSM_U64)M->Bios.ElToritoEfiLba * 2048ULL;
++  if (!M->Host.ReadDisk || Len > M->Bios.HddSizeBytes || Off > M->Bios.HddSizeBytes - Len) {
++    return CSM_FALSE;
++  }
++  return M->Host.ReadDisk(M->Host.Ctx, CSM_DRIVE_HDD, Off, Len, Out);
++}
++
++static CSM_BOOL
++FatDiskRead(CSM_MACHINE *M, CSM_U64 Off, CSM_U32 Len, void *Out)
++{
++  return gUefiExt.FatOnHdd ? HddRead(M, Off, Len, Out) : IsoRead(M, Off, Len, Out);
++}
++
++// GPT EFI System Partition Type GUID: {C12A7328-F81F-11D2-BA4B-00A0C93EC93B}
++static const CSM_U8 gGptEspTypeGuid[16] = {
++  0x28u, 0x73u, 0x2Au, 0xC1u, 0x1Fu, 0xF8u, 0xD2u, 0x11u,
++  0xBAu, 0x4Bu, 0x00u, 0xA0u, 0xC9u, 0x3Eu, 0xC9u, 0x3Bu
++};
++
++// --- FAT12 / FAT16 / FAT32 over El Torito 0xEF image or GPT HDD ESP ---
++static CSM_BOOL
++FatInitAtOffset(CSM_MACHINE *M, CSM_U64 ImgOff, CSM_BOOL OnHdd)
++{
++  CSM_BOOL SavedOnHdd = gUefiExt.FatOnHdd;
++  gUefiExt.FatOnHdd = OnHdd;
++
+   CSM_U8 Bpb[512];
+-  if (!IsoRead(M, ImgOff, 512u, Bpb)) return CSM_FALSE;
++  if (!FatDiskRead(M, ImgOff, 512u, Bpb)) {
++    gUefiExt.FatOnHdd = SavedOnHdd;
++    return CSM_FALSE;
++  }
+ 
+   CSM_U16 BytesPerSec = CsmReadLe16(Bpb + 11);
+   CSM_U8  SecPerClus  = Bpb[13];
+@@ -896,19 +940,27 @@ FatInitFromElTorito(CSM_MACHINE *M)
+   CSM_U32 FatSz32     = CsmReadLe32(Bpb + 36);
+ 
+   if (BytesPerSec != 512u && BytesPerSec != 1024u && BytesPerSec != 2048u && BytesPerSec != 4096u) {
++    gUefiExt.FatOnHdd = SavedOnHdd;
+     return CSM_FALSE;
+   }
+   if (SecPerClus == 0u || (SecPerClus & (SecPerClus - 1u)) != 0u || NumFats == 0u || RsvdSecs == 0u) {
++    gUefiExt.FatOnHdd = SavedOnHdd;
+     return CSM_FALSE;
+   }
+ 
+   CSM_U32 TotSec = (TotSec16 != 0u) ? (CSM_U32)TotSec16 : TotSec32;
+   CSM_U32 FatSz  = (FatSz16 != 0u) ? (CSM_U32)FatSz16 : FatSz32;
+-  if (TotSec == 0u || FatSz == 0u) return CSM_FALSE;
++  if (TotSec == 0u || FatSz == 0u) {
++    gUefiExt.FatOnHdd = SavedOnHdd;
++    return CSM_FALSE;
++  }
+ 
+   CSM_U32 RootDirSecs = ((CSM_U32)RootEntCnt * 32u + (BytesPerSec - 1u)) / BytesPerSec;
+   CSM_U32 DataStart   = (CSM_U32)RsvdSecs + (CSM_U32)NumFats * FatSz + RootDirSecs;
+-  if (DataStart >= TotSec) return CSM_FALSE;
++  if (DataStart >= TotSec) {
++    gUefiExt.FatOnHdd = SavedOnHdd;
++    return CSM_FALSE;
++  }
+ 
+   CSM_U32 DataSecs = TotSec - DataStart;
+   CSM_U32 Clusters = DataSecs / SecPerClus;
+@@ -940,6 +992,98 @@ FatInitFromElTorito(CSM_MACHINE *M)
+   return CSM_TRUE;
+ }
+ 
++static CSM_BOOL
++FatInitFromElTorito(CSM_MACHINE *M)
++{
++  if (M->Bios.ElToritoEfiLba == 0u) return CSM_FALSE;
++  return FatInitAtOffset(M, (CSM_U64)M->Bios.ElToritoEfiLba * 2048ULL, CSM_FALSE);
++}
++
++static CSM_BOOL
++HddParseGpt(CSM_MACHINE *M)
++{
++  if (gUefiExt.HddGptParsed) {
++    return (gUefiExt.HddPartCount > 0u);
++  }
++  gUefiExt.HddGptParsed    = CSM_TRUE;
++  gUefiExt.HddPartCount    = 0u;
++  gUefiExt.HddEspPartPlus1 = 0u;
++
++  if (!M->Host.ReadDisk || M->Bios.HddSizeBytes < 34ULL * 512ULL) {
++    return CSM_FALSE;
++  }
++
++  CSM_U8 Hdr[512];
++  if (!HddRead(M, 512ULL, 512u, Hdr)) return CSM_FALSE;
++  if (CsmCmpMem(Hdr, "EFI PART", 8) != 0) return CSM_FALSE;
++
++  CSM_U64 PartEntryLba = CsmReadLe64(Hdr + 72);
++  CSM_U32 NumEntries   = CsmReadLe32(Hdr + 80);
++  CSM_U32 EntrySize    = CsmReadLe32(Hdr + 84);
++  if (PartEntryLba < 2ULL || EntrySize < 128u || EntrySize > 512u) {
++    return CSM_FALSE;
++  }
++  if (NumEntries > 128u) NumEntries = 128u;
++
++  CSM_U64 DiskLbas = M->Bios.HddSizeBytes / 512ULL;
++  for (CSM_U32 e = 0u; e < NumEntries && gUefiExt.HddPartCount < CSM_UEFI_MAX_HDD_PARTS; e++) {
++    CSM_U8 Ent[128];
++    CSM_U64 EntOff = PartEntryLba * 512ULL + (CSM_U64)e * (CSM_U64)EntrySize;
++    if (!HddRead(M, EntOff, 128u, Ent)) break;
++
++    CSM_BOOL AnyNonZero = CSM_FALSE;
++    for (CSM_U32 b = 0u; b < 16u; b++) {
++      if (Ent[b] != 0u) { AnyNonZero = CSM_TRUE; break; }
++    }
++    if (!AnyNonZero) continue;
++
++    CSM_U64 StartLba = CsmReadLe64(Ent + 32);
++    CSM_U64 EndLba   = CsmReadLe64(Ent + 40);
++    if (StartLba == 0ULL || EndLba < StartLba || EndLba >= DiskLbas) continue;
++
++    UEFI_HDD_PART *P = &gUefiExt.HddParts[gUefiExt.HddPartCount++];
++    CsmZeroMem(P, sizeof(*P));
++    P->PartNum  = e + 1u;
++    P->StartLba = StartLba;
++    P->NumLbas  = EndLba - StartLba + 1ULL;
++    CsmCopyMem(P->PartGuid, Ent + 16, 16u);
++    P->IsEsp = (CsmCmpMem(Ent + 0, gGptEspTypeGuid, 16u) == 0);
++  }
++  return (gUefiExt.HddPartCount > 0u);
++}
++
++static CSM_BOOL
++FatInitFromHddGpt(CSM_MACHINE *M)
++{
++  if (!HddParseGpt(M)) return CSM_FALSE;
++
++  // First pass: look for a partition with the standard EFI System Partition Type GUID
++  for (CSM_U32 i = 0u; i < gUefiExt.HddPartCount; i++) {
++    const UEFI_HDD_PART *P = &gUefiExt.HddParts[i];
++    if (!P->IsEsp) continue;
++    if (FatInitAtOffset(M, P->StartLba * 512ULL, CSM_TRUE)) {
++      gUefiExt.HddEspPartPlus1 = i + 1u;
++      CsmLogMsg(M, "[UEFI] Mounted GPT ESP partition %u (LBA %llu, %llu MiB, FAT%u)\n",
++                P->PartNum, (unsigned long long)P->StartLba,
++                (unsigned long long)((P->NumLbas * 512ULL) >> 20), gUefiExt.FatType);
++      return CSM_TRUE;
++    }
++  }
++
++  // Fallback pass: accept any FAT-formatted GPT partition
++  for (CSM_U32 i = 0u; i < gUefiExt.HddPartCount; i++) {
++    const UEFI_HDD_PART *P = &gUefiExt.HddParts[i];
++    if (P->IsEsp) continue;
++    if (FatInitAtOffset(M, P->StartLba * 512ULL, CSM_TRUE)) {
++      gUefiExt.HddEspPartPlus1 = i + 1u;
++      CsmLogMsg(M, "[UEFI] Mounted GPT FAT%u partition %u (LBA %llu)\n",
++                gUefiExt.FatType, P->PartNum, (unsigned long long)P->StartLba);
++      return CSM_TRUE;
++    }
++  }
++  return CSM_FALSE;
++}
++
+ static CSM_U32
+ FatNextCluster(CSM_MACHINE *M, CSM_U32 Clus)
+ {
+@@ -947,18 +1091,18 @@ FatNextCluster(CSM_MACHINE *M, CSM_U32 Clus)
+   if (gUefiExt.FatType == 12u) {
+     CSM_U64 Off = FatBase + (CSM_U64)Clus + ((CSM_U64)Clus / 2ULL);
+     CSM_U8 B[2];
+-    if (!IsoRead(M, Off, 2u, B)) return 0xFFFFFFFFu;
++    if (!FatDiskRead(M, Off, 2u, B)) return 0xFFFFFFFFu;
+     CSM_U16 V = CsmReadLe16(B);
+     V = (Clus & 1u) ? (CSM_U16)(V >> 4) : (CSM_U16)(V & 0x0FFFu);
+     return (V >= 0x0FF8u) ? 0xFFFFFFFFu : (CSM_U32)V;
+   } else if (gUefiExt.FatType == 16u) {
+     CSM_U8 B[2];
+-    if (!IsoRead(M, FatBase + (CSM_U64)Clus * 2ULL, 2u, B)) return 0xFFFFFFFFu;
++    if (!FatDiskRead(M, FatBase + (CSM_U64)Clus * 2ULL, 2u, B)) return 0xFFFFFFFFu;
+     CSM_U16 V = CsmReadLe16(B);
+     return (V >= 0xFFF8u) ? 0xFFFFFFFFu : (CSM_U32)V;
+   } else {
+     CSM_U8 B[4];
+-    if (!IsoRead(M, FatBase + (CSM_U64)Clus * 4ULL, 4u, B)) return 0xFFFFFFFFu;
++    if (!FatDiskRead(M, FatBase + (CSM_U64)Clus * 4ULL, 4u, B)) return 0xFFFFFFFFu;
+     CSM_U32 V = CsmReadLe32(B) & 0x0FFFFFFFu;
+     return (V >= 0x0FFFFFF8u) ? 0xFFFFFFFFu : V;
+   }
+@@ -993,7 +1137,7 @@ FatReadFileData(CSM_MACHINE *M, CSM_U32 StartClus, CSM_U64 FileSize,
+   CSM_U32 Done = 0;
+   while (Done < Want && Cur >= 2u && Cur != 0xFFFFFFFFu) {
+     CSM_U32 Chunk = CSM_MIN(Want - Done, ClusBytes - InClus);
+-    if (!IsoRead(M, FatClusterOffset(M, Cur) + InClus, Chunk, Dst + Done)) {
++    if (!FatDiskRead(M, FatClusterOffset(M, Cur) + InClus, Chunk, Dst + Done)) {
+       return CSM_FALSE;
+     }
+     Done += Chunk;
+@@ -1067,7 +1211,7 @@ FatWalkDir(CSM_MACHINE *M, CSM_U32 DirClus, const char *TargetName,
+       ReadOff = FatClusterOffset(M, CurClus) + InClus;
+     }
+ 
+-    if (!IsoRead(M, ReadOff, ChunkLen, Sec)) break;
++    if (!FatDiskRead(M, ReadOff, ChunkLen, Sec)) break;
+ 
+     for (CSM_U32 o = 0; o + 32u <= ChunkLen; o += 32u) {
+       const CSM_U8 *E = Sec + o;
+@@ -1582,6 +1726,13 @@ VfsLookup(CSM_MACHINE *M, const char *Path, VFS_LOOKUP *Out)
+   while (*Trim == '\\' || *Trim == '/') Trim++;
+ 
+   if (*Trim == '\0') {
++    if (gUefiExt.FatOnHdd && M->Uefi.HasFatBootImg) {
++      Out->Found      = CSM_TRUE;
++      Out->IsDir      = CSM_TRUE;
++      Out->IsFat      = CSM_TRUE;
++      Out->FatCluster = (gUefiExt.FatType == 32u) ? gUefiExt.FatRootCluster : 0u;
++      return CSM_TRUE;
++    }
+     if (M->Uefi.HasUdf) {
+       Out->Found      = CSM_TRUE;
+       Out->IsDir      = CSM_TRUE;
+@@ -1606,6 +1757,20 @@ VfsLookup(CSM_MACHINE *M, const char *Path, VFS_LOOKUP *Out)
+     return CSM_FALSE;
+   }
+ 
++  // 0. If active boot filesystem is GPT HDD ESP FAT, resolve exclusively on HDD ESP
++  if (gUefiExt.FatOnHdd && M->Uefi.HasFatBootImg) {
++    FAT_DIR_RESULT Fr;
++    if (FatLookupPath(M, Trim, &Fr)) {
++      Out->Found      = CSM_TRUE;
++      Out->IsDir      = Fr.IsDir;
++      Out->IsFat      = CSM_TRUE;
++      Out->FatCluster = Fr.StartClus;
++      Out->FileSize   = Fr.Size;
++      return CSM_TRUE;
++    }
++    return CSM_FALSE;
++  }
++
+   // 1. Try UDF
+   if (M->Uefi.HasUdf) {
+     UDF_DIR_RESULT Ur;
+@@ -1667,12 +1832,75 @@ VfsReadFile(CSM_MACHINE *M, const VFS_LOOKUP *F, CSM_U64 Offset, CSM_U32 Len,
+   return CSM_TRUE;
+ }
+ 
++static CSM_BOOL
++UefiVfsHasAnyLoader(CSM_MACHINE *M)
++{
++  VFS_LOOKUP Lk;
++  if (VfsLookup(M, "\\EFI\\BOOT\\BOOTX64.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) return CSM_TRUE;
++  if (VfsLookup(M, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) return CSM_TRUE;
++  if (VfsLookup(M, "\\EFI\\BOOT\\BOOTIA32.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) return CSM_TRUE;
++  return CSM_FALSE;
++}
++
+ static void
+ UefiProbeFilesystems(CSM_MACHINE *M)
+ {
+-  if (!M->Uefi.HasFatBootImg) FatInitFromElTorito(M);
+-  if (!M->Uefi.HasUdf)        UdfInit(M);
+-  if (!M->Uefi.HasIso9660)    Iso9660Init(M);
++  // Always parse HDD GPT table when an HDD is attached so UEFI exposes all GPT partition handles
++  if (M->Bios.HddSizeBytes >= 34ULL * 512ULL) {
++    HddParseGpt(M);
++  }
++
++  CSM_BOOL PreferHdd = (M->Bios.CdSizeBytes == 0ULL) ||
++                       (M->Host.BootDeviceOrder == 2u) ||
++                       (M->Host.BootDeviceOrder == 3u);
++
++  if (PreferHdd) {
++    if (!M->Uefi.HasFatBootImg && FatInitFromHddGpt(M)) {
++      if (UefiVfsHasAnyLoader(M)) {
++        M->Uefi.HasUdf     = CSM_FALSE;
++        M->Uefi.HasIso9660 = CSM_FALSE;
++        return;
++      }
++      M->Uefi.HasFatBootImg    = CSM_FALSE;
++      gUefiExt.FatOnHdd        = CSM_FALSE;
++      gUefiExt.HddEspPartPlus1 = 0u;
++    }
++    if (M->Bios.CdSizeBytes > 0ULL) {
++      if (!M->Uefi.HasFatBootImg) FatInitFromElTorito(M);
++      if (!M->Uefi.HasUdf)        UdfInit(M);
++      if (!M->Uefi.HasIso9660)    Iso9660Init(M);
++    }
++    return;
++  }
++
++  if (M->Bios.CdSizeBytes > 0ULL) {
++    if (!M->Uefi.HasFatBootImg) FatInitFromElTorito(M);
++    if (!M->Uefi.HasUdf)        UdfInit(M);
++    if (!M->Uefi.HasIso9660)    Iso9660Init(M);
++  }
++
++  // If CD-ROM has no UEFI loader, fall back to HDD GPT ESP
++  if (!UefiVfsHasAnyLoader(M) && M->Bios.HddSizeBytes >= 34ULL * 512ULL) {
++    CSM_BOOL PrevUdf = M->Uefi.HasUdf;
++    CSM_BOOL PrevIso = M->Uefi.HasIso9660;
++    CSM_BOOL PrevFat = M->Uefi.HasFatBootImg;
++    CSM_U64  PrevOff = M->Uefi.FatImgOffset;
++    CSM_U64  PrevSz  = M->Uefi.FatImgSize;
++    if (FatInitFromHddGpt(M)) {
++      if (UefiVfsHasAnyLoader(M)) {
++        M->Uefi.HasUdf     = CSM_FALSE;
++        M->Uefi.HasIso9660 = CSM_FALSE;
++        return;
++      }
++      M->Uefi.HasUdf           = PrevUdf;
++      M->Uefi.HasIso9660       = PrevIso;
++      M->Uefi.HasFatBootImg    = PrevFat;
++      M->Uefi.FatImgOffset     = PrevOff;
++      M->Uefi.FatImgSize       = PrevSz;
++      gUefiExt.FatOnHdd        = CSM_FALSE;
++      gUefiExt.HddEspPartPlus1 = 0u;
++    }
++  }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1825,12 +2053,19 @@ CsmUefiDetectBootable(CSM_MACHINE *M, CSM_BOOL *HasX64, CSM_BOOL *HasIa32)
+ {
+   if (HasX64)  *HasX64  = CSM_FALSE;
+   if (HasIa32) *HasIa32 = CSM_FALSE;
+-  if (!M || M->Bios.CdSizeBytes == 0u) return CSM_FALSE;
++  if (!M || (M->Bios.CdSizeBytes == 0ULL && M->Bios.HddSizeBytes < 34ULL * 512ULL)) {
++    return CSM_FALSE;
++  }
+ 
++  gUefiExt.FatOnHdd        = CSM_FALSE;
++  gUefiExt.HddGptParsed    = CSM_FALSE;
++  gUefiExt.HddPartCount    = 0u;
++  gUefiExt.HddEspPartPlus1 = 0u;
+   UefiProbeFilesystems(M);
+ 
+   VFS_LOOKUP Lk;
+-  CSM_BOOL X64  = VfsLookup(M, "\\EFI\\BOOT\\BOOTX64.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u;
++  CSM_BOOL X64  = (VfsLookup(M, "\\EFI\\BOOT\\BOOTX64.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) ||
++                  (VfsLookup(M, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi", &Lk) && !Lk.IsDir && Lk.FileSize > 256u);
+   CSM_BOOL Ia32 = VfsLookup(M, "\\EFI\\BOOT\\BOOTIA32.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u;
+ 
+   if (HasX64)  *HasX64  = X64;
+@@ -2247,12 +2482,13 @@ UefiBuildAllTables(CSM_MACHINE *M)
+   if (M->Uefi.Is64Bit) CsmPhysWrite64(M, M->Uefi.ConOutProtocolGpa + 9u * 8u, gUefiExt.ConOutModeGpa);
+   else                 CsmPhysWrite32(M, M->Uefi.ConOutProtocolGpa + 9u * 4u, (CSM_U32)gUefiExt.ConOutModeGpa);
+ 
+-  // 5. Boot Volume Device Path:
+-  //    - Parent Raw Optical Drive: Acpi(PNP0A03,0) / Pci(1F,2) / Sata(1,FFFF,0) / EndEntire
+-  //    - Boot Partition (FsHandle): Acpi(PNP0A03,0) / Pci(1F,2) / Sata(1,FFFF,0) / CDROM(0,Start,Secs) / EndEntire
+-  //    - GOP Display Device Path:   Acpi(PNP0A03,0) / Pci(02,0) / EndEntire
+-  CSM_U64 CdRawDpGpa = UefiFwAlloc(M, 40u, 8u);
+-  CSM_U64 GopDpGpa   = UefiFwAlloc(M, 32u, 8u);
++  // 5. Boot Volume Device Paths:
++  //    - Parent Raw Optical Drive: Acpi(PNP0A03,0) / Pci(1F,2) / Sata(0,FFFF,0) / EndEntire
++  //    - CD-ROM Boot Partition:    Acpi(PNP0A03,0) / Pci(1F,2) / Sata(0,FFFF,0) / CDROM(0,Start,Secs) / EndEntire
++  //    - GOP Display Device Path:  Acpi(PNP0A03,0) / Pci(02,0) / EndEntire
++  CSM_U64 CdRawDpGpa  = UefiFwAlloc(M, 40u, 8u);
++  CSM_U64 CdPartDpGpa = UefiFwAlloc(M, 64u, 8u);
++  CSM_U64 GopDpGpa    = UefiFwAlloc(M, 32u, 8u);
+   {
+     CSM_U64 CdSecs = (M->Host.GetDiskSize != NULL)
+                        ? (M->Host.GetDiskSize(M->Host.Ctx, CSM_DRIVE_CDROM) / 2048ULL)
+@@ -2262,7 +2498,7 @@ UefiBuildAllTables(CSM_MACHINE *M)
+     CSM_U64 PartSecs  = (M->Bios.ElToritoEfiSectors > 0u) ? ((CSM_U64)M->Bios.ElToritoEfiSectors + 3ULL) / 4ULL : CdSecs;
+     if (PartStart + PartSecs > CdSecs) { PartStart = 0ULL; PartSecs = CdSecs; }
+ 
+-    // Parent Raw CD-ROM Device Path
++    // Parent Raw CD-ROM Device Path (ICH9 AHCI Port 0 = CD-ROM)
+     CsmPhysWrite8 (M, CdRawDpGpa + 0u,  0x02u); CsmPhysWrite8 (M, CdRawDpGpa + 1u,  0x01u);
+     CsmPhysWrite16(M, CdRawDpGpa + 2u,  12u);   CsmPhysWrite32(M, CdRawDpGpa + 4u,  0x0A0341D0u);
+     CsmPhysWrite32(M, CdRawDpGpa + 8u,  0u);
+@@ -2270,7 +2506,7 @@ UefiBuildAllTables(CSM_MACHINE *M)
+     CsmPhysWrite16(M, CdRawDpGpa + 14u, 6u);    CsmPhysWrite8 (M, CdRawDpGpa + 16u, 0x02u);
+     CsmPhysWrite8 (M, CdRawDpGpa + 17u, 0x1Fu);
+     CsmPhysWrite8 (M, CdRawDpGpa + 18u, 0x03u); CsmPhysWrite8 (M, CdRawDpGpa + 19u, 0x12u);
+-    CsmPhysWrite16(M, CdRawDpGpa + 20u, 10u);   CsmPhysWrite16(M, CdRawDpGpa + 22u, 1u);
++    CsmPhysWrite16(M, CdRawDpGpa + 20u, 10u);   CsmPhysWrite16(M, CdRawDpGpa + 22u, 0u);
+     CsmPhysWrite16(M, CdRawDpGpa + 24u, 0xFFFFu); CsmPhysWrite16(M, CdRawDpGpa + 26u, 0u);
+     CsmPhysWrite8 (M, CdRawDpGpa + 28u, 0x7Fu); CsmPhysWrite8 (M, CdRawDpGpa + 29u, 0xFFu);
+     CsmPhysWrite16(M, CdRawDpGpa + 30u, 4u);
+@@ -2285,38 +2521,39 @@ UefiBuildAllTables(CSM_MACHINE *M)
+     CsmPhysWrite8 (M, GopDpGpa + 18u, 0x7Fu); CsmPhysWrite8 (M, GopDpGpa + 19u, 0xFFu);
+     CsmPhysWrite16(M, GopDpGpa + 20u, 4u);
+ 
+-    // Logical Boot Volume Device Path (FsHandle)
+-    M->Uefi.DevicePathGpa = UefiFwAlloc(M, 64u, 8u);
+-    CsmCopyMem(M->Ram + M->Uefi.DevicePathGpa, M->Ram + CdRawDpGpa, 28u);
++    // Logical CD-ROM Boot Volume Device Path
++    CsmCopyMem(M->Ram + CdPartDpGpa, M->Ram + CdRawDpGpa, 28u);
+     // CDROM Media Device Path node (type=4, sub=2, len=24)
+-    CsmPhysWrite8 (M, M->Uefi.DevicePathGpa + 28u, 0x04u);
+-    CsmPhysWrite8 (M, M->Uefi.DevicePathGpa + 29u, 0x02u);
+-    CsmPhysWrite16(M, M->Uefi.DevicePathGpa + 30u, 24u);
+-    CsmPhysWrite32(M, M->Uefi.DevicePathGpa + 32u, 0u);
+-    CsmPhysWrite64(M, M->Uefi.DevicePathGpa + 36u, PartStart);
+-    CsmPhysWrite64(M, M->Uefi.DevicePathGpa + 44u, PartSecs);
++    CsmPhysWrite8 (M, CdPartDpGpa + 28u, 0x04u);
++    CsmPhysWrite8 (M, CdPartDpGpa + 29u, 0x02u);
++    CsmPhysWrite16(M, CdPartDpGpa + 30u, 24u);
++    CsmPhysWrite32(M, CdPartDpGpa + 32u, 0u);
++    CsmPhysWrite64(M, CdPartDpGpa + 36u, PartStart);
++    CsmPhysWrite64(M, CdPartDpGpa + 44u, PartSecs);
+     // End Entire (type=0x7F, sub=0xFF, len=4)
+-    CsmPhysWrite8 (M, M->Uefi.DevicePathGpa + 52u, 0x7Fu);
+-    CsmPhysWrite8 (M, M->Uefi.DevicePathGpa + 53u, 0xFFu);
+-    CsmPhysWrite16(M, M->Uefi.DevicePathGpa + 54u, 4u);
++    CsmPhysWrite8 (M, CdPartDpGpa + 52u, 0x7Fu);
++    CsmPhysWrite8 (M, CdPartDpGpa + 53u, 0xFFu);
++    CsmPhysWrite16(M, CdPartDpGpa + 54u, 4u);
++    M->Uefi.DevicePathGpa = CdPartDpGpa;
+   }
+ 
+   // 6. BlockIo + DiskIo + SimpleFileSystem for CD-ROM (Partition handle + Parent Raw handle)
+-  M->Uefi.BlockIoMediaGpa = UefiFwAlloc(M, 32u, 8u);
++  CSM_U64 CdPartMediaGpa = UefiFwAlloc(M, 32u, 8u);
+   CSM_U64 CdBlocks = (M->Bios.CdSizeBytes >= 2048ULL) ? (M->Bios.CdSizeBytes / 2048ULL - 1ULL) : 0ULL;
+-  CsmPhysWrite32(M, M->Uefi.BlockIoMediaGpa + 0u,  1u);         // MediaId
+-  CsmPhysWrite8 (M, M->Uefi.BlockIoMediaGpa + 4u,  1u);         // RemovableMedia
+-  CsmPhysWrite8 (M, M->Uefi.BlockIoMediaGpa + 5u,  1u);         // MediaPresent
+-  CsmPhysWrite8 (M, M->Uefi.BlockIoMediaGpa + 6u,  1u);         // LogicalPartition = TRUE (CDROM boot partition)
+-  CsmPhysWrite8 (M, M->Uefi.BlockIoMediaGpa + 7u,  1u);         // ReadOnly
+-  CsmPhysWrite8 (M, M->Uefi.BlockIoMediaGpa + 8u,  0u);         // WriteCaching
+-  CsmPhysWrite32(M, M->Uefi.BlockIoMediaGpa + 12u, 2048u);      // BlockSize
+-  CsmPhysWrite32(M, M->Uefi.BlockIoMediaGpa + 16u, 1u);         // IoAlign
+-  CsmPhysWrite64(M, M->Uefi.BlockIoMediaGpa + 24u, CdBlocks);   // LastBlock
++  CsmPhysWrite32(M, CdPartMediaGpa + 0u,  1u);         // MediaId
++  CsmPhysWrite8 (M, CdPartMediaGpa + 4u,  1u);         // RemovableMedia
++  CsmPhysWrite8 (M, CdPartMediaGpa + 5u,  1u);         // MediaPresent
++  CsmPhysWrite8 (M, CdPartMediaGpa + 6u,  1u);         // LogicalPartition = TRUE (CDROM boot partition)
++  CsmPhysWrite8 (M, CdPartMediaGpa + 7u,  1u);         // ReadOnly
++  CsmPhysWrite8 (M, CdPartMediaGpa + 8u,  0u);         // WriteCaching
++  CsmPhysWrite32(M, CdPartMediaGpa + 12u, 2048u);      // BlockSize
++  CsmPhysWrite32(M, CdPartMediaGpa + 16u, 1u);         // IoAlign
++  CsmPhysWrite64(M, CdPartMediaGpa + 24u, CdBlocks);   // LastBlock
++  M->Uefi.BlockIoMediaGpa = CdPartMediaGpa;
+ 
+   CSM_U64 CdRawMediaGpa = UefiFwAlloc(M, 32u, 8u);
+-  CsmCopyMem(M->Ram + CdRawMediaGpa, M->Ram + M->Uefi.BlockIoMediaGpa, 32u);
+-  CsmPhysWrite8 (M, CdRawMediaGpa + 6u, 0u);                    // LogicalPartition = FALSE (parent raw CD-ROM)
++  CsmCopyMem(M->Ram + CdRawMediaGpa, M->Ram + CdPartMediaGpa, 32u);
++  CsmPhysWrite8 (M, CdRawMediaGpa + 6u, 0u);           // LogicalPartition = FALSE (parent raw CD-ROM)
+   CSM_U64 CdRawBlkIoGpa = UefiFwAlloc(M, 8u + 5u * P, 16u);
+   CsmPhysWrite64(M, CdRawBlkIoGpa + 0u, 0x0000000000010000ULL);
+   if (M->Uefi.Is64Bit) {
+@@ -2333,31 +2570,33 @@ UefiBuildAllTables(CSM_MACHINE *M)
+     CsmPhysWrite32(M, CdRawBlkIoGpa + 24u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
+   }
+ 
+-  M->Uefi.BlockIoProtocolGpa = UefiFwAlloc(M, 8u + 5u * P, 16u);
+-  CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 0u, 0x0000000000010000ULL);
++  CSM_U64 CdPartBlkIoGpa = UefiFwAlloc(M, 8u + 5u * P, 16u);
++  CsmPhysWrite64(M, CdPartBlkIoGpa + 0u, 0x0000000000010000ULL);
+   if (M->Uefi.Is64Bit) {
+-    CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 8u,  M->Uefi.BlockIoMediaGpa);
+-    CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
+-    CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 24u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
+-    CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 32u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
+-    CsmPhysWrite64(M, M->Uefi.BlockIoProtocolGpa + 40u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
++    CsmPhysWrite64(M, CdPartBlkIoGpa + 8u,  CdPartMediaGpa);
++    CsmPhysWrite64(M, CdPartBlkIoGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
++    CsmPhysWrite64(M, CdPartBlkIoGpa + 24u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
++    CsmPhysWrite64(M, CdPartBlkIoGpa + 32u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
++    CsmPhysWrite64(M, CdPartBlkIoGpa + 40u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
+   } else {
+-    CsmPhysWrite32(M, M->Uefi.BlockIoProtocolGpa + 8u,  (CSM_U32)M->Uefi.BlockIoMediaGpa);
+-    CsmPhysWrite32(M, M->Uefi.BlockIoProtocolGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
+-    CsmPhysWrite32(M, M->Uefi.BlockIoProtocolGpa + 16u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
+-    CsmPhysWrite32(M, M->Uefi.BlockIoProtocolGpa + 20u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
+-    CsmPhysWrite32(M, M->Uefi.BlockIoProtocolGpa + 24u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
++    CsmPhysWrite32(M, CdPartBlkIoGpa + 8u,  (CSM_U32)CdPartMediaGpa);
++    CsmPhysWrite32(M, CdPartBlkIoGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
++    CsmPhysWrite32(M, CdPartBlkIoGpa + 16u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
++    CsmPhysWrite32(M, CdPartBlkIoGpa + 20u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
++    CsmPhysWrite32(M, CdPartBlkIoGpa + 24u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
+   }
++  M->Uefi.BlockIoProtocolGpa = CdPartBlkIoGpa;
+ 
+-  M->Uefi.DiskIoProtocolGpa = UefiFwAlloc(M, 8u + 2u * P, 16u);
+-  CsmPhysWrite64(M, M->Uefi.DiskIoProtocolGpa + 0u, 0x0000000000010000ULL);
++  CSM_U64 CdDiskIoGpa = UefiFwAlloc(M, 8u + 2u * P, 16u);
++  CsmPhysWrite64(M, CdDiskIoGpa + 0u, 0x0000000000010000ULL);
+   if (M->Uefi.Is64Bit) {
+-    CsmPhysWrite64(M, M->Uefi.DiskIoProtocolGpa + 8u,  UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
+-    CsmPhysWrite64(M, M->Uefi.DiskIoProtocolGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
++    CsmPhysWrite64(M, CdDiskIoGpa + 8u,  UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
++    CsmPhysWrite64(M, CdDiskIoGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
+   } else {
+-    CsmPhysWrite32(M, M->Uefi.DiskIoProtocolGpa + 8u,  (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
+-    CsmPhysWrite32(M, M->Uefi.DiskIoProtocolGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
++    CsmPhysWrite32(M, CdDiskIoGpa + 8u,  (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
++    CsmPhysWrite32(M, CdDiskIoGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
+   }
++  M->Uefi.DiskIoProtocolGpa = CdDiskIoGpa;
+ 
+   M->Uefi.FsProtocolGpa = UefiFwAlloc(M, 8u + P, 16u);
+   CsmPhysWrite64(M, M->Uefi.FsProtocolGpa + 0u, 0x0000000000010000ULL);
+@@ -2409,34 +2648,45 @@ UefiBuildAllTables(CSM_MACHINE *M)
+   // 9. Register Handles & Protocol Bindings
+   gUefiExt.ConHandleGpa     = UefiNewHandle();
+   gUefiExt.GopHandleGpa     = UefiNewHandle();
+-  M->Uefi.FsHandleGpa       = UefiNewHandle();
+   gUefiExt.UnicodeHandleGpa = UefiNewHandle();
+ 
+   UefiBindProtocol(gUefiExt.ConHandleGpa,     &gGuidConIn,        M->Uefi.ConInProtocolGpa);
+   UefiBindProtocol(gUefiExt.ConHandleGpa,     &gGuidConOut,       M->Uefi.ConOutProtocolGpa);
+   UefiBindProtocol(gUefiExt.GopHandleGpa,     &gGuidGop,          M->Uefi.GopProtocolGpa);
+   UefiBindProtocol(gUefiExt.GopHandleGpa,     &gGuidDevicePath,   GopDpGpa);
+-  {
+-    CSM_U64 CdRawH = UefiNewHandle();
+-    UefiBindProtocol(CdRawH, &gGuidBlockIo,    CdRawBlkIoGpa);
+-    UefiBindProtocol(CdRawH, &gGuidDiskIo,     M->Uefi.DiskIoProtocolGpa);
+-    UefiBindProtocol(CdRawH, &gGuidDevicePath, CdRawDpGpa);
+-  }
+-  UefiBindProtocol(M->Uefi.FsHandleGpa,       &gGuidSimpleFs,     M->Uefi.FsProtocolGpa);
+-  UefiBindProtocol(M->Uefi.FsHandleGpa,       &gGuidBlockIo,      M->Uefi.BlockIoProtocolGpa);
+-  UefiBindProtocol(M->Uefi.FsHandleGpa,       &gGuidDiskIo,       M->Uefi.DiskIoProtocolGpa);
+-  UefiBindProtocol(M->Uefi.FsHandleGpa,       &gGuidDevicePath,   M->Uefi.DevicePathGpa);
+   UefiBindProtocol(gUefiExt.UnicodeHandleGpa, &gGuidUnicodeCol,   M->Uefi.UnicodeCollationGpa);
+   UefiBindProtocol(gUefiExt.UnicodeHandleGpa, &gGuidUnicodeCol2,  M->Uefi.UnicodeCollationGpa);
+ 
+-  // Optional HDD BlockIo / DiskIo handle if virtual HDD is attached
++  if (M->Bios.CdSizeBytes >= 2048ULL) {
++    CSM_U64 CdRawH  = UefiNewHandle();
++    CSM_U64 CdPartH = UefiNewHandle();
++    UefiBindProtocol(CdRawH,  &gGuidBlockIo,    CdRawBlkIoGpa);
++    UefiBindProtocol(CdRawH,  &gGuidDiskIo,     CdDiskIoGpa);
++    UefiBindProtocol(CdRawH,  &gGuidDevicePath, CdRawDpGpa);
++    UefiBindProtocol(CdPartH, &gGuidBlockIo,    CdPartBlkIoGpa);
++    UefiBindProtocol(CdPartH, &gGuidDiskIo,     CdDiskIoGpa);
++    UefiBindProtocol(CdPartH, &gGuidDevicePath, CdPartDpGpa);
++    if (!gUefiExt.FatOnHdd) {
++      M->Uefi.FsHandleGpa   = CdPartH;
++      M->Uefi.DevicePathGpa = CdPartDpGpa;
++      UefiBindProtocol(CdPartH, &gGuidSimpleFs, M->Uefi.FsProtocolGpa);
++    }
++  }
++
++  // Optional HDD Raw BlockIo / DiskIo / DevicePath handle + per-GPT-partition handles
+   if (M->Bios.HddSizeBytes >= 512ULL) {
++    // Raw SATA HDD Device Path: Acpi(PNP0A03,0) / Pci(1F,2) / Sata(1,FFFF,0) / EndEntire
++    gUefiExt.HddDevicePathGpa = UefiFwAlloc(M, 40u, 8u);
++    CsmCopyMem(M->Ram + gUefiExt.HddDevicePathGpa, M->Ram + CdRawDpGpa, 32u);
++    CsmPhysWrite16(M, gUefiExt.HddDevicePathGpa + 22u, 1u); // ICH9 AHCI Port 1 = SATA HDD
++
+     gUefiExt.HddHandleGpa = UefiNewHandle();
+     gUefiExt.HddBlockIoMediaGpa = UefiFwAlloc(M, 32u, 8u);
+     CSM_U64 HddBlocks = M->Bios.HddSizeBytes / 512ULL - 1ULL;
+     CsmPhysWrite32(M, gUefiExt.HddBlockIoMediaGpa + 0u,  2u);        // MediaId
+     CsmPhysWrite8 (M, gUefiExt.HddBlockIoMediaGpa + 4u,  0u);        // Fixed
+     CsmPhysWrite8 (M, gUefiExt.HddBlockIoMediaGpa + 5u,  1u);        // Present
++    CsmPhysWrite8 (M, gUefiExt.HddBlockIoMediaGpa + 6u,  0u);        // LogicalPartition = FALSE (raw disk)
+     CsmPhysWrite8 (M, gUefiExt.HddBlockIoMediaGpa + 7u,  0u);        // Writable
+     CsmPhysWrite32(M, gUefiExt.HddBlockIoMediaGpa + 12u, 512u);      // BlockSize
+     CsmPhysWrite32(M, gUefiExt.HddBlockIoMediaGpa + 16u, 1u);        // IoAlign
+@@ -2466,8 +2716,82 @@ UefiBuildAllTables(CSM_MACHINE *M)
+       CsmPhysWrite32(M, gUefiExt.HddDiskIoGpa + 8u,  (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
+       CsmPhysWrite32(M, gUefiExt.HddDiskIoGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
+     }
+-    UefiBindProtocol(gUefiExt.HddHandleGpa, &gGuidBlockIo, gUefiExt.HddBlockIoGpa);
+-    UefiBindProtocol(gUefiExt.HddHandleGpa, &gGuidDiskIo,  gUefiExt.HddDiskIoGpa);
++    UefiBindProtocol(gUefiExt.HddHandleGpa, &gGuidBlockIo,    gUefiExt.HddBlockIoGpa);
++    UefiBindProtocol(gUefiExt.HddHandleGpa, &gGuidDiskIo,     gUefiExt.HddDiskIoGpa);
++    UefiBindProtocol(gUefiExt.HddHandleGpa, &gGuidDevicePath, gUefiExt.HddDevicePathGpa);
++
++    // Expose a logical BlockIo + DiskIo + HD(..., GPT, PartGuid) handle for every GPT partition
++    for (CSM_U32 pi = 0u; pi < gUefiExt.HddPartCount; pi++) {
++      UEFI_HDD_PART *Pt = &gUefiExt.HddParts[pi];
++      Pt->HandleGpa = UefiNewHandle();
++
++      // Device Path: Acpi(PNP0A03,0) / Pci(1F,2) / Sata(1,FFFF,0) / HD(PartNum,GPT,Guid,Start,Size) / EndEntire
++      Pt->DpGpa = UefiFwAlloc(M, 80u, 8u);
++      CsmCopyMem(M->Ram + Pt->DpGpa, M->Ram + gUefiExt.HddDevicePathGpa, 28u);
++      CsmPhysWrite8 (M, Pt->DpGpa + 28u, 0x04u);            // Media Device Path
++      CsmPhysWrite8 (M, Pt->DpGpa + 29u, 0x01u);            // Hard Drive
++      CsmPhysWrite16(M, Pt->DpGpa + 30u, 42u);              // Length = 42 bytes
++      CsmPhysWrite32(M, Pt->DpGpa + 32u, Pt->PartNum);      // 1-based GPT partition number
++      CsmPhysWrite64(M, Pt->DpGpa + 36u, Pt->StartLba);     // PartitionStart
++      CsmPhysWrite64(M, Pt->DpGpa + 44u, Pt->NumLbas);      // PartitionSize
++      CsmPhysWrite  (M, Pt->DpGpa + 52u, 16u, Pt->PartGuid);// UniquePartitionGuid
++      CsmPhysWrite8 (M, Pt->DpGpa + 68u, 0x02u);            // MBRType = GPT
++      CsmPhysWrite8 (M, Pt->DpGpa + 69u, 0x02u);            // SignatureType = GUID
++      CsmPhysWrite8 (M, Pt->DpGpa + 70u, 0x7Fu);            // End Entire
++      CsmPhysWrite8 (M, Pt->DpGpa + 71u, 0xFFu);
++      CsmPhysWrite16(M, Pt->DpGpa + 72u, 4u);
++
++      Pt->BlockIoMediaGpa = UefiFwAlloc(M, 32u, 8u);
++      CSM_U64 LastBlk = (Pt->NumLbas > 0ULL) ? (Pt->NumLbas - 1ULL) : 0ULL;
++      CsmPhysWrite32(M, Pt->BlockIoMediaGpa + 0u,  10u + pi); // MediaId
++      CsmPhysWrite8 (M, Pt->BlockIoMediaGpa + 4u,  0u);       // RemovableMedia = FALSE
++      CsmPhysWrite8 (M, Pt->BlockIoMediaGpa + 5u,  1u);       // MediaPresent = TRUE
++      CsmPhysWrite8 (M, Pt->BlockIoMediaGpa + 6u,  1u);       // LogicalPartition = TRUE
++      CsmPhysWrite8 (M, Pt->BlockIoMediaGpa + 7u,  0u);       // ReadOnly = FALSE
++      CsmPhysWrite8 (M, Pt->BlockIoMediaGpa + 8u,  0u);       // WriteCaching = FALSE
++      CsmPhysWrite32(M, Pt->BlockIoMediaGpa + 12u, 512u);     // BlockSize
++      CsmPhysWrite32(M, Pt->BlockIoMediaGpa + 16u, 1u);       // IoAlign
++      CsmPhysWrite64(M, Pt->BlockIoMediaGpa + 24u, LastBlk);
++
++      Pt->BlockIoGpa = UefiFwAlloc(M, 8u + 5u * P, 16u);
++      CsmPhysWrite64(M, Pt->BlockIoGpa + 0u, 0x0000000000010000ULL);
++      if (M->Uefi.Is64Bit) {
++        CsmPhysWrite64(M, Pt->BlockIoGpa + 8u,  Pt->BlockIoMediaGpa);
++        CsmPhysWrite64(M, Pt->BlockIoGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
++        CsmPhysWrite64(M, Pt->BlockIoGpa + 24u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
++        CsmPhysWrite64(M, Pt->BlockIoGpa + 32u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
++        CsmPhysWrite64(M, Pt->BlockIoGpa + 40u, UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
++      } else {
++        CsmPhysWrite32(M, Pt->BlockIoGpa + 8u,  (CSM_U32)Pt->BlockIoMediaGpa);
++        CsmPhysWrite32(M, Pt->BlockIoGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_RESET));
++        CsmPhysWrite32(M, Pt->BlockIoGpa + 16u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_READ));
++        CsmPhysWrite32(M, Pt->BlockIoGpa + 20u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_WRITE));
++        CsmPhysWrite32(M, Pt->BlockIoGpa + 24u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_BLKIO_FLUSH));
++      }
++
++      Pt->DiskIoGpa = UefiFwAlloc(M, 8u + 2u * P, 16u);
++      CsmPhysWrite64(M, Pt->DiskIoGpa + 0u, 0x0000000000010000ULL);
++      if (M->Uefi.Is64Bit) {
++        CsmPhysWrite64(M, Pt->DiskIoGpa + 8u,  UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
++        CsmPhysWrite64(M, Pt->DiskIoGpa + 16u, UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
++      } else {
++        CsmPhysWrite32(M, Pt->DiskIoGpa + 8u,  (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_READ));
++        CsmPhysWrite32(M, Pt->DiskIoGpa + 12u, (CSM_U32)UefiTrampolineGpa(M, UEFI_SVC_DISKIO_WRITE));
++      }
++
++      UefiBindProtocol(Pt->HandleGpa, &gGuidBlockIo,    Pt->BlockIoGpa);
++      UefiBindProtocol(Pt->HandleGpa, &gGuidDiskIo,     Pt->DiskIoGpa);
++      UefiBindProtocol(Pt->HandleGpa, &gGuidDevicePath, Pt->DpGpa);
++
++      if (gUefiExt.FatOnHdd && gUefiExt.HddEspPartPlus1 == pi + 1u) {
++        M->Uefi.FsHandleGpa        = Pt->HandleGpa;
++        M->Uefi.DevicePathGpa      = Pt->DpGpa;
++        M->Uefi.BlockIoProtocolGpa = Pt->BlockIoGpa;
++        M->Uefi.BlockIoMediaGpa    = Pt->BlockIoMediaGpa;
++        M->Uefi.DiskIoProtocolGpa  = Pt->DiskIoGpa;
++        UefiBindProtocol(Pt->HandleGpa, &gGuidSimpleFs, M->Uefi.FsProtocolGpa);
++      }
++    }
+   }
+ 
+   // 9b. Network Handle: EFI_SIMPLE_NETWORK_PROTOCOL + EFI_PXE_BASE_CODE_PROTOCOL + DevicePath
+@@ -2785,7 +3109,7 @@ UefiPrepareBootInternal(CSM_MACHINE *M, const CSM_U8 *PeBuf, CSM_U32 PeLen,
+                   M->HighRamSize / 4096ULL, CSM_EFI_MEMORY_WB);
+   }
+ 
+-  if (M->Bios.CdSizeBytes > 0ULL) {
++  if (M->Bios.CdSizeBytes > 0ULL || M->Bios.HddSizeBytes >= 34ULL * 512ULL) {
+     UefiProbeFilesystems(M);
+   }
+   UefiSeedDefaultVars();
+@@ -2794,8 +3118,24 @@ UefiPrepareBootInternal(CSM_MACHINE *M, const CSM_U8 *PeBuf, CSM_U32 PeLen,
+   // Switch Bochs VBE / GOP display to 1024x768x32 at LFB 0xE0000000
+   CsmVgaSetMode(M, gGopModes[0].Width, gGopModes[0].Height, 32u, CSM_TRUE);
+ 
+-  const char *UsePath = BootPath ? BootPath
+-                                 : (Boot64Bit ? "\\EFI\\BOOT\\BOOTX64.EFI" : "\\EFI\\BOOT\\BOOTIA32.EFI");
++  const char *UsePath = BootPath;
++  if (!UsePath) {
++    if (Boot64Bit) {
++      VFS_LOOKUP Lk;
++      if (gUefiExt.FatOnHdd &&
++          VfsLookup(M, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) {
++        UsePath = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
++      } else if (VfsLookup(M, "\\EFI\\BOOT\\BOOTX64.EFI", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) {
++        UsePath = "\\EFI\\BOOT\\BOOTX64.EFI";
++      } else if (VfsLookup(M, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi", &Lk) && !Lk.IsDir && Lk.FileSize > 256u) {
++        UsePath = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
++      } else {
++        UsePath = "\\EFI\\BOOT\\BOOTX64.EFI";
++      }
++    } else {
++      UsePath = "\\EFI\\BOOT\\BOOTIA32.EFI";
++    }
++  }
+   CSM_U64 ImgBase = 0, ImgSize = 0, Entry = 0;
+   CSM_BOOL Loaded = CSM_FALSE;
+   if (PeBuf != NULL && PeLen > 0u) {
+@@ -4400,14 +4740,36 @@ CsmUefiHypercall(CSM_MACHINE *M, CSM_U32 ServiceId)
+       CSM_U64 BufSz  = M->Uefi.Is64Bit ? UefiArg(M, 3) : UefiArg(M, 4);
+       CSM_U64 BufPtr = M->Uefi.Is64Bit ? UefiArg(M, 4) : UefiArg(M, 5);
+ 
+-      CSM_BOOL IsHdd    = (gUefiExt.HddBlockIoGpa != 0ULL && This == gUefiExt.HddBlockIoGpa);
+-      CSM_U32  DriveId  = IsHdd ? CSM_DRIVE_HDD : CSM_DRIVE_CDROM;
+-      CSM_U32  BlkSz    = IsHdd ? 512u : 2048u;
+-      CSM_U64  DiskSz   = IsHdd ? M->Bios.HddSizeBytes : M->Bios.CdSizeBytes;
+-      CSM_U64  ByteOff  = Lba * (CSM_U64)BlkSz;
++      CSM_BOOL Writable  = CSM_FALSE;
++      CSM_U32  DriveId   = CSM_DRIVE_CDROM;
++      CSM_U32  BlkSz     = 2048u;
++      CSM_U64  BaseOff   = 0ULL;
++      CSM_U64  PartBytes = M->Bios.CdSizeBytes;
++
++      if (gUefiExt.HddBlockIoGpa != 0ULL && This == gUefiExt.HddBlockIoGpa) {
++        Writable  = CSM_TRUE;
++        DriveId   = CSM_DRIVE_HDD;
++        BlkSz     = 512u;
++        BaseOff   = 0ULL;
++        PartBytes = M->Bios.HddSizeBytes;
++      } else {
++        for (CSM_U32 pi = 0u; pi < gUefiExt.HddPartCount; pi++) {
++          if (gUefiExt.HddParts[pi].BlockIoGpa != 0ULL && This == gUefiExt.HddParts[pi].BlockIoGpa) {
++            Writable  = CSM_TRUE;
++            DriveId   = CSM_DRIVE_HDD;
++            BlkSz     = 512u;
++            BaseOff   = gUefiExt.HddParts[pi].StartLba * 512ULL;
++            PartBytes = gUefiExt.HddParts[pi].NumLbas * 512ULL;
++            break;
++          }
++        }
++      }
+ 
+-      if (ServiceId == UEFI_SVC_BLKIO_WRITE && !IsHdd) { Ret = EFI_WRITE_PROTECTED; break; }
+-      if (ByteOff + BufSz > DiskSz) { Ret = EFI_INVALID_PARAMETER; break; }
++      if (ServiceId == UEFI_SVC_BLKIO_WRITE && !Writable) { Ret = EFI_WRITE_PROTECTED; break; }
++      if (Lba > PartBytes / (CSM_U64)BlkSz) { Ret = EFI_INVALID_PARAMETER; break; }
++      CSM_U64 RelOff = Lba * (CSM_U64)BlkSz;
++      if (BufSz > PartBytes || RelOff > PartBytes - BufSz) { Ret = EFI_INVALID_PARAMETER; break; }
++      CSM_U64 ByteOff = BaseOff + RelOff;
+ 
+       CSM_U8 Tmp[8192];
+       CSM_U64 Done = 0;
+@@ -4439,26 +4801,45 @@ CsmUefiHypercall(CSM_MACHINE *M, CSM_U32 ServiceId)
+       CSM_U64 BufSz  = M->Uefi.Is64Bit ? UefiArg(M, 3) : UefiArg(M, 4);
+       CSM_U64 BufPtr = M->Uefi.Is64Bit ? UefiArg(M, 4) : UefiArg(M, 5);
+ 
+-      CSM_BOOL IsHdd  = (gUefiExt.HddDiskIoGpa != 0ULL && This == gUefiExt.HddDiskIoGpa);
+-      CSM_U32  DriveId = IsHdd ? CSM_DRIVE_HDD : CSM_DRIVE_CDROM;
+-      CSM_U64  DiskSz  = IsHdd ? M->Bios.HddSizeBytes : M->Bios.CdSizeBytes;
++      CSM_BOOL Writable  = CSM_FALSE;
++      CSM_U32  DriveId   = CSM_DRIVE_CDROM;
++      CSM_U64  BaseOff   = 0ULL;
++      CSM_U64  PartBytes = M->Bios.CdSizeBytes;
+ 
+-      if (ServiceId == UEFI_SVC_DISKIO_WRITE && !IsHdd) { Ret = EFI_WRITE_PROTECTED; break; }
+-      if (Offset + BufSz > DiskSz) { Ret = EFI_INVALID_PARAMETER; break; }
++      if (gUefiExt.HddDiskIoGpa != 0ULL && This == gUefiExt.HddDiskIoGpa) {
++        Writable  = CSM_TRUE;
++        DriveId   = CSM_DRIVE_HDD;
++        BaseOff   = 0ULL;
++        PartBytes = M->Bios.HddSizeBytes;
++      } else {
++        for (CSM_U32 pi = 0u; pi < gUefiExt.HddPartCount; pi++) {
++          if (gUefiExt.HddParts[pi].DiskIoGpa != 0ULL && This == gUefiExt.HddParts[pi].DiskIoGpa) {
++            Writable  = CSM_TRUE;
++            DriveId   = CSM_DRIVE_HDD;
++            BaseOff   = gUefiExt.HddParts[pi].StartLba * 512ULL;
++            PartBytes = gUefiExt.HddParts[pi].NumLbas * 512ULL;
++            break;
++          }
++        }
++      }
++
++      if (ServiceId == UEFI_SVC_DISKIO_WRITE && !Writable) { Ret = EFI_WRITE_PROTECTED; break; }
++      if (BufSz > PartBytes || Offset > PartBytes - BufSz) { Ret = EFI_INVALID_PARAMETER; break; }
++      CSM_U64 ByteOff = BaseOff + Offset;
+ 
+       CSM_U8 Tmp[8192];
+       CSM_U64 Done = 0;
+       while (Done < BufSz) {
+         CSM_U32 Chunk = (CSM_U32)CSM_MIN(BufSz - Done, (CSM_U64)sizeof(Tmp));
+         if (ServiceId == UEFI_SVC_DISKIO_READ) {
+-          if (!M->Host.ReadDisk || !M->Host.ReadDisk(M->Host.Ctx, DriveId, Offset + Done, Chunk, Tmp)) {
++          if (!M->Host.ReadDisk || !M->Host.ReadDisk(M->Host.Ctx, DriveId, ByteOff + Done, Chunk, Tmp)) {
+             Ret = EFI_DEVICE_ERROR;
+             break;
+           }
+           UefiWriteMem(M, BufPtr + Done, Chunk, Tmp);
+         } else {
+           UefiReadMem(M, BufPtr + Done, Chunk, Tmp);
+-          if (!M->Host.WriteDisk || !M->Host.WriteDisk(M->Host.Ctx, DriveId, Offset + Done, Chunk, Tmp)) {
++          if (!M->Host.WriteDisk || !M->Host.WriteDisk(M->Host.Ctx, DriveId, ByteOff + Done, Chunk, Tmp)) {
+             Ret = EFI_DEVICE_ERROR;
+             break;
+           }
+@@ -4652,7 +5033,11 @@ CsmUefiHypercall(CSM_MACHINE *M, CSM_U32 ServiceId)
+                                 M->Uefi.Files[Slot].FileSize, M->Uefi.Files[Slot].IsDir);
+         UefiWritePtr(M, SzPtr, OutSz);
+       } else if (UefiGuidEqual(&G, &gGuidFsInfo)) {
+-        const char *VolName = "AURORA_CSM";
++        const char *VolName = gUefiExt.FatOnHdd ? "EFI_SYSTEM" : "AURORA_CSM";
++        CSM_U64 VolSize = gUefiExt.FatOnHdd ? M->Uefi.FatImgSize : M->Bios.CdSizeBytes;
++        CSM_U32 BlkSize = gUefiExt.FatOnHdd
++                            ? (gUefiExt.FatBytesPerSec ? gUefiExt.FatBytesPerSec : 512u)
++                            : 2048u;
+         CSM_U64 Need = 36ULL + (CsmStrLen(VolName) + 1u) * 2ULL;
+         UefiWritePtr(M, SzPtr, Need);
+         if (Have < Need) { Ret = EFI_BUFFER_TOO_SMALL; break; }
+@@ -4660,14 +5045,14 @@ CsmUefiHypercall(CSM_MACHINE *M, CSM_U32 ServiceId)
+         CsmZeroMem(Info, sizeof(Info));
+         CsmWriteLe64(Info + 0,  Need);
+         Info[8] = 1u;  // ReadOnly
+-        CsmWriteLe64(Info + 16, M->Bios.CdSizeBytes);
++        CsmWriteLe64(Info + 16, VolSize);
+         CsmWriteLe64(Info + 24, 0ULL);
+-        CsmWriteLe32(Info + 32, 2048u);
++        CsmWriteLe32(Info + 32, BlkSize);
+         UefiWriteMem(M, BufPtr, 36u, Info);
+         UefiWriteAsciiToUtf16(M, BufPtr + 36u, VolName);
+         Ret = EFI_SUCCESS;
+       } else if (UefiGuidEqual(&G, &gGuidFsVolLabel)) {
+-        const char *VolName = "AURORA_CSM";
++        const char *VolName = gUefiExt.FatOnHdd ? "EFI_SYSTEM" : "AURORA_CSM";
+         CSM_U64 Need = (CsmStrLen(VolName) + 1u) * 2ULL;
+         UefiWritePtr(M, SzPtr, Need);
+         if (Have < Need) { Ret = EFI_BUFFER_TOO_SMALL; break; }
+-- 
+2.54.0 (Apple Git-157)
+

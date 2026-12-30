@@ -38,6 +38,12 @@ typedef enum {
 } brick_exit_reason_t;
 
 typedef enum {
+    BRICK_BOOT_ORDER_AUTO = 0,
+    BRICK_BOOT_ORDER_ISO  = 1,
+    BRICK_BOOT_ORDER_HDD  = 3,
+} brick_boot_order_t;
+
+typedef enum {
     BRICK_NET_NONE         = 0,
     BRICK_NET_VMNET_SHARED = 1, /* macOS vmnet.framework NAT shared mode */
 } brick_net_mode_t;
@@ -64,15 +70,17 @@ typedef struct {
     const char        *fb_ppm_path;     /* Optional PPM path written on exit */
 
     uint64_t           ram_mb;          /* Guest RAM in MiB (default: 4096 for Win11, min 64) */
-    uint32_t           num_vcpus;       /* 1..4 (Phase 1/2: 1; Phase 3: SMP) */
+    uint32_t           num_vcpus;       /* 1..4 (default: 2 for Win11 SMP) */
     brick_boot_mode_t  boot_mode;       /* Default: BRICK_VM_BOOT_AUTO */
+    brick_boot_order_t boot_order;      /* Default: BRICK_BOOT_ORDER_AUTO */
     uint64_t           max_steps;       /* 0 = unlimited */
 
-    bool               enable_tso;      /* Default: true (ACTLR_EL1.EnTSO) */
-    bool               enable_jit;      /* Default: true */
-    bool               enable_hwmmu;    /* Default: true (EL1 TTBR1 4 KiB Shadow MMU) */
-    bool               enable_audio;    /* Default: true (CoreAudio output unless on_audio_pcm set) */
-    brick_net_mode_t   net_mode;        /* Default: BRICK_NET_NONE */
+    bool               enable_tso;        /* Default: true (ACTLR_EL1.EnTSO) */
+    bool               enable_jit;        /* Default: true */
+    bool               enable_hwmmu;      /* Default: true (EL1 TTBR1 4 KiB Shadow MMU) */
+    bool               enable_audio;      /* Default: true (CoreAudio output unless on_audio_pcm set) */
+    bool               enable_legacy_ide; /* Default: false (UEFI disables duplicate PIIX3 IDE; AHCI only) */
+    brick_net_mode_t   net_mode;          /* Default: BRICK_NET_NONE */
     bool               use_4kb_ipa;     /* Default: true (macOS 26+ HV_IPA_GRANULE_4KB) */
     bool               verbose_log;     /* Print CSM diagnostic logs to stderr */
 
@@ -84,6 +92,7 @@ typedef struct {
     bool                tso_active;
     bool                hwmmu_active;
     bool                net_link_up;
+    uint32_t            num_vcpus;
     uint32_t            fb_width;
     uint32_t            fb_height;
     uint64_t            total_insns;

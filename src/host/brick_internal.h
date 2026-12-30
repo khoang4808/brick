@@ -51,9 +51,11 @@ typedef struct brick_net   brick_net_t;
 struct brick_vm {
     brick_config_t     cfg;
     bool               vm_created;
-    bool               vcpu_created;
-    hv_vcpu_t          vcpu;
-    hv_vcpu_exit_t    *vcpu_exit;
+    hv_vcpu_t          vcpus[BRICK_MAX_VCPUS];
+    _Atomic bool       vcpu_active[BRICK_MAX_VCPUS];
+    pthread_t          ap_threads[BRICK_MAX_VCPUS];
+    bool               ap_spawned[BRICK_MAX_VCPUS];
+    pthread_mutex_t    io_lock;
     _Atomic bool       stop_requested;
     _Atomic bool       running;
 

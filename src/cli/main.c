@@ -24,15 +24,19 @@ static void on_sigint(int sig) {
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --iso <boot.iso> [options]\n"
+            "       %s --hdd <disk.img> [options]\n"
             "       %s --create-hdd <disk.img> <size_GiB>\n"
             "\n"
             "Options:\n"
             "  --iso <path>               Boot CD-ROM ISO image (El Torito BIOS or UEFI x64/IA32)\n"
-            "  --hdd <path>               Optional raw SATA/IDE hard disk image (read/write)\n"
+            "  --hdd <path>               Optional raw SATA hard disk image (read/write; UEFI GPT ESP bootable)\n"
             "  --create-hdd <path> <GiB>  Create a new sparse raw HDD image and exit\n"
             "  --guest-bin <path>         Path to brick-guest.bin EL1 payload (default: next to binary)\n"
             "  --ram <MiB>                Guest RAM in MiB (default: 4096)\n"
+            "  --cpus <1..4>              Number of guest x86/x64 vCPUs (default: 2)\n"
             "  --boot <mode>              auto | bios | uefi | uefi32 (default: auto)\n"
+            "  --boot-order <dev>         auto | iso | hdd (default: auto)\n"
+            "  --legacy-ide               Expose legacy PIIX3 IDE alongside AHCI even in UEFI mode\n"
             "  --gui                      Open native Metal display window (default unless --headless/--fb-ppm)\n"
             "  --headless                 Run without opening a display window\n"
             "  --nearest                  Use crisp nearest-neighbor pixel scaling in Metal window\n"
@@ -46,7 +50,7 @@ static void print_usage(const char *prog) {
             "  --ipa-16k                  Use 16 KiB IPA granule instead of default 4 KiB (HV_IPA_GRANULE_4KB)\n"
             "  -v, --verbose              Print AuroraCsm diagnostic logs to stderr\n"
             "  -h, --help                 Show this help\n",
-            prog, prog);
+            prog, prog, prog);
 }
 
 static bool resolve_default_guest_bin(char *out, size_t cap) {
@@ -95,6 +99,8 @@ int main(int argc, char **argv) {
             cfg.guest_bin_path = argv[++i];
         } else if (strcmp(a, "--ram") == 0 && i + 1 < argc) {
             cfg.ram_mb = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(a, "--cpus") == 0 && i + 1 < argc) {
+            cfg.num_vcpus = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(a, "--max-steps") == 0 && i + 1 < argc) {
             cfg.max_steps = strtoull(argv[++i], NULL, 0);
         } else if (strcmp(a, "--fb-ppm") == 0 && i + 1 < argc) {
@@ -109,6 +115,17 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Unknown boot mode: %s\n", m);
                 return 2;
             }
+        } else if (strcmp(a, "--boot-order") == 0 && i + 1 < argc) {
+            const char *o = argv[++i];
+            if (strcmp(o, "auto") == 0)     cfg.boot_order = BRICK_BOOT_ORDER_AUTO;
+            else if (strcmp(o, "iso") == 0) cfg.boot_order = BRICK_BOOT_ORDER_ISO;
+            else if (strcmp(o, "hdd") == 0) cfg.boot_order = BRICK_BOOT_ORDER_HDD;
+            else {
+                fprintf(stderr, "Unknown boot order: %s\n", o);
+                return 2;
+            }
+        } else if (strcmp(a, "--legacy-ide") == 0) {
+            cfg.enable_legacy_ide = true;
         } else if (strcmp(a, "--gui") == 0) {
             force_gui = true;
         } else if (strcmp(a, "--headless") == 0) {
@@ -175,9 +192,10 @@ int main(int argc, char **argv) {
 
     double mips = (st.elapsed_sec > 0.0) ? ((double)st.total_insns / st.elapsed_sec / 1e6) : 0.0;
     fprintf(stderr,
-            "\n[brick] EXIT=%s TSO=%u HWMMU=%u NET=%u insns=%llu (%.2f MIPS in %.3fs) RIP=0x%llx\n"
+            "\n[brick] EXIT=%s CPUS=%u TSO=%u HWMMU=%u NET=%u insns=%llu (%.2f MIPS in %.3fs) RIP=0x%llx\n"
             "[brick] HWMMU fills4K=%llu fills2M=%llu bails=%llu cr3=%llu/%llu fb=%llu hvc=%llu\n",
             brick_exit_reason_str(reason),
+            st.num_vcpus,
             st.tso_active ? 1u : 0u,
             st.hwmmu_active ? 1u : 0u,
             st.net_link_up ? 1u : 0u,

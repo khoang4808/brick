@@ -95,6 +95,7 @@ typedef struct {
     uint32_t disable_pxe;
     uint32_t disable_audio;
     uint32_t disable_usb;
+    uint32_t disable_ide;
 
     /* Guest-filled telemetry / exit summary */
     uint64_t guest_exit_reason;

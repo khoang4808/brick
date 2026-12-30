@@ -2,8 +2,8 @@
  * Brick - Freestanding AArch64 EL1 Guest Host Bridge for AuroraCsm.
  *
  * Implements CSM_HOST_OPS over shared memory and HVC #0 traps to the macOS
- * Hypervisor.framework (or future Linux/KVM) VMM, keeping AuroraCsm core
- * completely unmodified and enabling EL1 4 KiB Hardware Shadow MMU + TSO.
+ * Hypervisor.framework (or future Linux/KVM) VMM, enabling EL1 4 KiB
+ * Hardware Shadow MMU + Apple Silicon hardware TSO.
  */
 
 #include <brick/abi.h>
@@ -319,6 +319,7 @@ void brick_guest_main(uint64_t vcpu_id) {
     ops.DisablePxe      = (CSM_U8)sh->disable_pxe;
     ops.DisableAudio    = (CSM_U8)sh->disable_audio;
     ops.DisableUsb      = (CSM_U8)sh->disable_usb;
+    ops.DisableIde      = (CSM_U8)sh->disable_ide;
 
     if (!sh->disable_audio) {
         ops.Audio.Ctx         = &g_ctx;
@@ -363,7 +364,41 @@ void brick_guest_main(uint64_t vcpu_id) {
     g_machine.MaxSteps = sh->max_steps;
     sh->hwmmu_active = g_machine.HwMmuEnabled ? 1ULL : 0ULL;
 
+    /* Launch secondary vCPUs (APs) via BRICK_HVC_VCPU_START before entering CsmMachineRun */
+    uint32_t launched_aps = 0u;
+    for (CSM_U32 v = 1u; v < g_machine.NumVcpus; v++) {
+        uint64_t started = brick_hvc(BRICK_HVC_VCPU_START, (uint64_t)v,
+                                     BRICK_IPA_GUEST_BASE, 0, 0, 0, NULL);
+        if (started) {
+            CSM_AP_VCPU *ap = CsmGetApVcpu(&g_machine, v);
+            CSM_U64 deadline = hyp_get_ticks_ns(&g_ctx) + 2000000000ULL;
+            while (ap && __atomic_load_n(&ap->HostOnline, __ATOMIC_ACQUIRE) == 0u &&
+                   hyp_get_ticks_ns(&g_ctx) < deadline) {
+                __asm__ volatile("yield");
+            }
+            if (ap && __atomic_load_n(&ap->HostOnline, __ATOMIC_ACQUIRE) != 0u) {
+                launched_aps++;
+                CsmLogMsg(&g_machine, "[brick-guest] SMP: vCPU%u online (HWMMU=%u JIT ready)\n",
+                          v, ap->Cpu.HwMmu ? 1u : 0u);
+            } else {
+                CsmLogMsg(&g_machine, "[brick-guest] SMP: vCPU%u startup timeout\n", v);
+            }
+        }
+    }
+
     CSM_EXIT_REASON reason = CsmMachineRun(&g_machine);
+
+    /* Wait for all secondary vCPUs to tear down JIT/HWMMU and go offline before CsmMachineDestroy */
+    if (launched_aps > 0u) {
+        CSM_U64 deadline = hyp_get_ticks_ns(&g_ctx) + 2000000000ULL;
+        for (CSM_U32 v = 1u; v < g_machine.NumVcpus; v++) {
+            CSM_AP_VCPU *ap = CsmGetApVcpu(&g_machine, v);
+            while (ap && __atomic_load_n(&ap->HostOnline, __ATOMIC_ACQUIRE) != 0u &&
+                   hyp_get_ticks_ns(&g_ctx) < deadline) {
+                __asm__ volatile("yield");
+            }
+        }
+    }
 
     /* Capture HWMMU telemetry before teardown clears Cpu.HwMmu */
     CSM_U64 fills4k = 0, fills2m = 0, bails = 0, cr3s = 0;
