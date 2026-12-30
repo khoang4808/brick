@@ -1,0 +1,109 @@
+/*
+ * Brick - Public C Library Interface (libbrick).
+ *
+ * Designed to be embedded both by the standalone `brick` CLI and by a future
+ * macOS Swift/SwiftUI application via a C bridging header or SwiftPM module.
+ */
+
+#ifndef BRICK_H_
+#define BRICK_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct brick_vm brick_vm_t;
+
+typedef enum {
+    BRICK_VM_BOOT_AUTO        = 0,
+    BRICK_VM_BOOT_LEGACY_BIOS = 1,
+    BRICK_VM_BOOT_UEFI_X64    = 2,
+    BRICK_VM_BOOT_UEFI_IA32   = 3,
+} brick_boot_mode_t;
+
+typedef enum {
+    BRICK_VM_EXIT_NONE         = 0,
+    BRICK_VM_EXIT_SHUTDOWN     = 1,
+    BRICK_VM_EXIT_REBOOT       = 2,
+    BRICK_VM_EXIT_USER_ESC     = 3,
+    BRICK_VM_EXIT_TRIPLE_FAULT = 4,
+    BRICK_VM_EXIT_BOOT_ERROR   = 5,
+    BRICK_VM_EXIT_MAX_STEPS    = 6,
+    BRICK_VM_EXIT_GUEST_PANIC  = 7,
+    BRICK_VM_EXIT_HOST_ERROR   = 8,
+} brick_exit_reason_t;
+
+/*
+ * Host UI / embedding callbacks (all optional; NULL uses CLI/headless defaults).
+ * Framebuffer `pixels` points directly into shared XRGB8888 guest memory and is
+ * valid for the duration of the callback (or while the VM is alive).
+ */
+typedef struct {
+    void *user_data;
+    void (*on_present_fb)(void *user_data, const uint32_t *pixels,
+                          uint32_t width, uint32_t height, uint32_t pitch_pixels);
+    void (*on_serial_out)(void *user_data, uint8_t byte);
+    void (*on_log)(void *user_data, const char *msg, size_t len);
+} brick_callbacks_t;
+
+typedef struct {
+    const char        *guest_bin_path;  /* Path to brick-guest.bin EL1 payload */
+    const char        *cdrom_path;      /* Boot ISO image (drive 0, read-only) */
+    const char        *hdd_path;        /* Optional SATA/IDE disk image (drive 1, r/w) */
+    const char        *fb_ppm_path;     /* Optional PPM path written on exit (Phase 1) */
+
+    uint64_t           ram_mb;          /* Guest RAM in MiB (default: 4096 for Win11, min 64) */
+    uint32_t           num_vcpus;       /* 1..4 (Phase 1 supports 1; Phase 3 enables SMP) */
+    brick_boot_mode_t  boot_mode;       /* Default: BRICK_VM_BOOT_AUTO */
+    uint64_t           max_steps;       /* 0 = unlimited */
+
+    bool               enable_tso;      /* Default: true (ACTLR_EL1.EnTSO) */
+    bool               enable_jit;      /* Default: true */
+    bool               enable_hwmmu;    /* Default: true (EL1 TTBR1 4 KiB Shadow MMU) */
+    bool               use_4kb_ipa;     /* Optional macOS 26+ HV_IPA_GRANULE_4KB */
+    bool               verbose_log;     /* Print CSM [CSM] log lines to stderr */
+
+    brick_callbacks_t  callbacks;
+} brick_config_t;
+
+typedef struct {
+    brick_exit_reason_t exit_reason;
+    bool                tso_active;
+    bool                hwmmu_active;
+    uint64_t            total_insns;
+    uint64_t            last_rip;
+    uint64_t            hwmmu_fills_4k;
+    uint64_t            hwmmu_fills_2m;
+    uint64_t            hwmmu_bails;
+    uint64_t            hwmmu_cr3_switches;
+    uint64_t            fb_present_count;
+    uint64_t            hvc_count;
+    double              elapsed_sec;
+} brick_stats_t;
+
+/* Initialize config with sensible defaults (4 GiB RAM, TSO + JIT + HWMMU on). */
+void brick_config_init(brick_config_t *cfg);
+
+/* Create VM, allocate and map guest IPA space, load EL1 payload, verify TSO. */
+brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err_cap);
+
+/* Run the VM synchronously until shutdown, error, or brick_vm_stop(). */
+brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out);
+
+/* Request asynchronous stop from another thread (e.g. UI close or SIGINT). */
+void brick_vm_stop(brick_vm_t *vm);
+
+/* Destroy VM, unmap memory, and close disk descriptors. */
+void brick_vm_destroy(brick_vm_t *vm);
+
+const char *brick_exit_reason_str(brick_exit_reason_t reason);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BRICK_H_ */

@@ -1,0 +1,9 @@
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.ppm
+*.iso
+*.img
+.DS_Store
