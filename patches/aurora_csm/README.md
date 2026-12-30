@@ -73,3 +73,16 @@ and patched in lexical order using the patches in this directory, keeping
        `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PAND/PANDN/POR/PXOR`, `PCMPEQ*/PCMPGT*`, `PUNPCKL*/H*`,
        `PACK*`, `PMULLW`/`PMULHW`/`PMULHUW`/`PMADDWD`/`PMULUDQ`, `PMIN*`/`PMAX*`, `PAVG*`,
        `PSHUFW`, `PSHUFB`, `PMOVMSKB`, and immediate/register `PSRL`/`PSRA`/`PSLL`.
+
+8. **`0008-jit-fix-zero-idiom-cmp-wzr-and-nzcv-hygiene.patch`**
+   - Fixes a critical upstream `AuroraCsmJitA64.c` bug in `EmitAluDirectRegReg()` where the
+     `XOR reg, reg` / `SUB reg, reg` zeroing idiom emitted `EmitCmpImm12(E, FALSE, A64_XZR, 0)`
+     when `E->NeedNzcv` was true. On ARM64, `SUBS (immediate)` interprets `Rn=31` as `WSP`
+     (stack pointer) rather than `WZR`, setting `ZF=0` whenever `SP != 0` — causing Windows 11
+     `dwmcore.dll` (`+0x14c761: sub rax, rax; jne`) to branch into `ModuleFailFastForHRESULT`
+     (`0x8000FFFF`) and repeatedly crash `dwm.exe` on mouse movement. Fixed by emitting
+     `EmitCmpReg(E, FALSE, A64_XZR, A64_XZR)` (`SUBS WZR, WZR, WZR`), which unconditionally
+     sets `N=0, Z=1, C=1, V=0`.
+   - Replaces the `ROUNDPS`/`PD`/`SS`/`SD` MXCSR rounding-mode `TST`+`B.NE` bail with
+     `UBFX`+`CBNZ` so live `NZCV` is never clobbered, and calls `JitDiscardVirtCc(E)` when
+     `POPCNT` or `PTEST` flags are dead.
