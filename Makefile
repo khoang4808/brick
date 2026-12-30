@@ -22,12 +22,12 @@ GUEST_CFLAGS := --target=aarch64-none-elf -march=armv8.4-a \
 
 GUEST_ASFLAGS := --target=aarch64-none-elf -march=armv8.4-a -g -Iinclude
 
-HOST_CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
-                 -Iinclude -Isrc/host
-HOST_OBJCFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter \
+HOST_CFLAGS    := -std=c11 -mmacosx-version-min=26.0 -O2 -g -Wall -Wextra -Wno-unused-parameter \
                   -Iinclude -Isrc/host
-HOST_LDFLAGS  := -framework Hypervisor -framework AudioToolbox -framework vmnet \
-                 -framework AppKit -framework Metal -framework QuartzCore -framework Carbon
+HOST_OBJCFLAGS := -mmacosx-version-min=26.0 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+                  -Iinclude -Isrc/host
+HOST_LDFLAGS   := -mmacosx-version-min=26.0 -framework Hypervisor -framework AudioToolbox -framework vmnet \
+                  -framework AppKit -framework Metal -framework QuartzCore -framework Carbon
 
 CSM_SRCS := \
 	third_party/aurora_csm/AuroraCsmAcpi.c \
@@ -113,8 +113,8 @@ test: all test-isos
 	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-legacy-csm.iso --ram 256 --boot bios --fb-ppm $(BUILD_DIR)/legacy.ppm -v
 	@echo "=== Running E2E UEFI x64 ISO (headless) ==="
 	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 256 --boot uefi --fb-ppm $(BUILD_DIR)/uefi.ppm -v
-	@echo "=== Running E2E UEFI x64 ISO (4 GiB RAM, --ipa-4k, --no-audio) ==="
-	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 4096 --boot uefi --ipa-4k --no-audio -v
+	@echo "=== Running E2E UEFI x64 ISO (4 GiB RAM, 4 KiB IPA granule, --no-audio) ==="
+	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 4096 --boot uefi --no-audio -v
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -43,7 +43,7 @@ static void print_usage(const char *prog) {
             "  --no-tso                   Disable Apple Silicon hardware TSO (ACTLR_EL1.EnTSO)\n"
             "  --no-jit                   Disable AArch64 dynamic binary translator\n"
             "  --no-hwmmu                 Disable EL1 4 KiB hardware shadow MMU (use SoftTLB)\n"
-            "  --ipa-4k                   Request macOS 26+ HV_IPA_GRANULE_4KB\n"
+            "  --ipa-16k                  Use 16 KiB IPA granule instead of default 4 KiB (HV_IPA_GRANULE_4KB)\n"
             "  -v, --verbose              Print AuroraCsm diagnostic logs to stderr\n"
             "  -h, --help                 Show this help\n",
             prog, prog);
@@ -127,6 +127,8 @@ int main(int argc, char **argv) {
             cfg.enable_hwmmu = false;
         } else if (strcmp(a, "--ipa-4k") == 0) {
             cfg.use_4kb_ipa = true;
+        } else if (strcmp(a, "--ipa-16k") == 0) {
+            cfg.use_4kb_ipa = false;
         } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
             cfg.verbose_log = true;
         } else {

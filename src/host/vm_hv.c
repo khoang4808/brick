@@ -48,7 +48,7 @@ void brick_config_init(brick_config_t *cfg) {
     cfg->enable_hwmmu = true;
     cfg->enable_audio = true;
     cfg->net_mode     = BRICK_NET_NONE;
-    cfg->use_4kb_ipa  = false;
+    cfg->use_4kb_ipa  = true;
     cfg->verbose_log  = false;
 }
 
@@ -226,12 +226,12 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     }
 
     if (cfg->use_4kb_ipa) {
-        if (__builtin_available(macOS 26.0, *)) {
-            hv_return_t grc = hv_vm_config_set_ipa_granule(vm_cfg, HV_IPA_GRANULE_4KB);
-            if (grc != HV_SUCCESS && cfg->verbose_log) {
-                fprintf(stderr, "[brick] HV_IPA_GRANULE_4KB unavailable (rc=0x%x); using default\n",
-                        (unsigned)grc);
-            }
+        hv_return_t grc = hv_vm_config_set_ipa_granule(vm_cfg, HV_IPA_GRANULE_4KB);
+        if (grc != HV_SUCCESS) {
+            set_err(err_buf, err_cap, "hv_vm_config_set_ipa_granule(4KB) failed: 0x%x", (unsigned)grc);
+            os_release(vm_cfg);
+            brick_vm_destroy(vm);
+            return NULL;
         }
     }
 
@@ -552,18 +552,16 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
     /* Enable and verify Apple Silicon hardware TSO (ACTLR_EL1.EnTSO = bit 1) */
     vm->tso_active = false;
     if (vm->cfg.enable_tso) {
-        if (__builtin_available(macOS 15.0, *)) {
-            uint64_t actlr = 0ULL;
-            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr);
-            hv_return_t trc = hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, actlr | (1ULL << 1));
-            uint64_t readback = 0ULL;
-            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &readback);
-            if (trc == HV_SUCCESS && (readback & (1ULL << 1)) != 0ULL) {
-                vm->tso_active = true;
-            } else {
-                fprintf(stderr, "[brick] WARNING: ACTLR_EL1.EnTSO failed (rc=0x%x, readback=0x%llx)\n",
-                        (unsigned)trc, (unsigned long long)readback);
-            }
+        uint64_t actlr = 0ULL;
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr);
+        hv_return_t trc = hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, actlr | (1ULL << 1));
+        uint64_t readback = 0ULL;
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &readback);
+        if (trc == HV_SUCCESS && (readback & (1ULL << 1)) != 0ULL) {
+            vm->tso_active = true;
+        } else {
+            fprintf(stderr, "[brick] WARNING: ACTLR_EL1.EnTSO failed (rc=0x%x, readback=0x%llx)\n",
+                    (unsigned)trc, (unsigned long long)readback);
         }
     }
     vm->shared->tso_hw_active = vm->tso_active ? 1u : 0u;

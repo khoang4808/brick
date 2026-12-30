@@ -3,7 +3,7 @@
 Standalone x86 / x86_64 virtual machine for Apple Silicon macOS (with an OS-agnostic guest ABI for future Linux/KVM support), running unmodified `AuroraCsm` inside `Hypervisor.framework` EL1 with:
 
 - **Apple Silicon Hardware TSO** (`HV_SYS_REG_ACTLR_EL1` bit 1 `EnTSO`, zero `DMB ISH` barriers in the AArch64 JIT)
-- **Bare-metal EL1 4 KiB Hardware Shadow MMU** (`AuroraCsmHwMmu.c`, mapping guest x86/x64 linear addresses into `TTBR1_EL1` with `TG1=4KB`, 16-bit rolling ASIDs, and native 2 MiB L2 superpages)
+- **4 KiB Stage-2 IPA Granule** (`HV_IPA_GRANULE_4KB`, macOS 26+) paired with **Bare-metal EL1 4 KiB Hardware Shadow MMU** (`AuroraCsmHwMmu.c`, mapping guest x86/x64 linear addresses into `TTBR1_EL1` with `TG1=4KB`, 16-bit rolling ASIDs, and native 2 MiB L2 superpages)
 - **ARMv8.4+ Rosetta-class acceleration** (`FEAT_FlagM2`, `FEAT_AFP` with `FPCR.AH|NEP`, `FEAT_LSE` atomics, untrapped `CNTVCT_EL0` inline `RDTSC`)
 - **Native macOS Desktop Frontend**: Metal `BGRA8Unorm` zero-swizzle display window, PS/2 + xHCI HID keyboard/mouse capture, CoreAudio real-time PCM output, sparse raw SATA/IDE disk backing, and optional `vmnet` shared networking
 - **Clean C library (`libbrick`)** in `include/brick/brick.h` designed for both CLI usage and a future Swift/SwiftUI desktop shell
@@ -40,7 +40,7 @@ brick/
 
 ## Build & Run
 
-Requires Xcode Command Line Tools (`xcrun clang`, `codesign`), Homebrew LLVM (`/opt/homebrew/opt/llvm/bin/{clang,llvm-objcopy}`, `/opt/homebrew/bin/ld.lld`), and macOS 15+ on Apple Silicon (`nasm` + `python3` for `make test`).
+Requires Xcode Command Line Tools (`xcrun clang`, `codesign`), Homebrew LLVM (`/opt/homebrew/opt/llvm/bin/{clang,llvm-objcopy}`, `/opt/homebrew/bin/ld.lld`), and **macOS 26+** on Apple Silicon (`nasm` + `python3` for `make test`).
 
 ```sh
 make -j8

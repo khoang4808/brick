@@ -73,7 +73,7 @@ typedef struct {
     bool               enable_hwmmu;    /* Default: true (EL1 TTBR1 4 KiB Shadow MMU) */
     bool               enable_audio;    /* Default: true (CoreAudio output unless on_audio_pcm set) */
     brick_net_mode_t   net_mode;        /* Default: BRICK_NET_NONE */
-    bool               use_4kb_ipa;     /* Optional macOS 26+ HV_IPA_GRANULE_4KB */
+    bool               use_4kb_ipa;     /* Default: true (macOS 26+ HV_IPA_GRANULE_4KB) */
     bool               verbose_log;     /* Print CSM diagnostic logs to stderr */
 
     brick_callbacks_t  callbacks;
