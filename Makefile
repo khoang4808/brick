@@ -86,7 +86,7 @@ aurora-src: $(AURORA_STAMP)
 $(AURORA_STAMP): $(wildcard $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h) $(AURORA_PATCHES)
 	@if [ ! -f "$(AURORA_UPSTREAM)/AuroraCsmCore.c" ]; then \
 		echo "Error: AuroraCsm submodule not initialized."; \
-		echo "Run: git submodule update --init --depth 1 third_party/mu"; \
+		echo "Run: git submodule update --init third_party/mu"; \
 		exit 1; \
 	fi
 	@rm -rf $(AURORA_SRC).tmp
@@ -145,7 +145,7 @@ $(BUILD_DIR)/brick: $(CLI_OBJ) $(UI_OBJ) $(BUILD_DIR)/libbrick.a entitlements/br
 test-isos:
 	@if [ ! -f "$(AURORA_UPSTREAM)/tests/build_e2e_isos.py" ]; then \
 		echo "Error: AuroraCsm submodule not initialized."; \
-		echo "Run: git submodule update --init --depth 1 third_party/mu"; \
+		echo "Run: git submodule update --init third_party/mu"; \
 		exit 1; \
 	fi
 	@mkdir -p $(BUILD_DIR)/isos

@@ -35,7 +35,7 @@ brick/
 │   │   └── ui_metal.m       # Native AppKit + Metal window with keyboard/mouse capture
 │   └── cli/main.c           # Signed CLI runner
 ├── patches/aurora_csm/      # Atomic patches applied into build/aurora_csm_src/ at build time
-├── third_party/mu/          # Shallow upstream aurora-silicon/mu submodule (unified-windows)
+├── third_party/mu/          # Shallow upstream aurora-silicon/mu submodule (pinned commit)
 └── entitlements/            # com.apple.security.hypervisor entitlement
 ```
 
@@ -43,10 +43,10 @@ brick/
 
 Requires Xcode Command Line Tools (`xcrun clang`, `codesign`), Homebrew LLVM (`/opt/homebrew/opt/llvm/bin/{clang,llvm-objcopy}`, `/opt/homebrew/bin/ld.lld`), and **macOS 26+** on Apple Silicon (`nasm` + `python3` for `make test`).
 
-Initialize the shallow `aurora-silicon/mu` submodule (non-recursive — avoids pulling gigabytes of unrelated EDK2 submodules):
+Initialize the pinned `aurora-silicon/mu` submodule (non-recursive — avoids pulling gigabytes of unrelated EDK2 submodules):
 
 ```sh
-git submodule update --init --depth 1 third_party/mu
+git submodule update --init third_party/mu
 make -j8
 make test
 ```

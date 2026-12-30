@@ -1,12 +1,13 @@
 # AuroraCsm Patch Stack
 
-Brick tracks upstream `AuroraCsm` via the shallow git submodule at `third_party/mu`
-(`https://github.com/aurora-silicon/mu.git`, branch `unified-windows`,
+Brick pins upstream `AuroraCsm` via the shallow git submodule at `third_party/mu`
+(`https://github.com/aurora-silicon/mu.git`, pinned to commit
+`449acaddf7f5741ae86060d55ff71dd26f4c974b`,
 `Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/`, license `BSD-2-Clause-Patent`).
 
 During `make`, the pristine submodule files are staged into `build/aurora_csm_src/`
 and patched in lexical order using the patches in this directory, keeping
-`third_party/mu` completely clean for easy `git submodule update --remote`.
+`third_party/mu` completely clean and reproducible until explicitly bumped.
 
 ## Active Patches
 
