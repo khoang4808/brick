@@ -168,12 +168,20 @@ static uint8_t event_ascii(NSEvent *ev) {
     return 0u;
 }
 
+#define BRICK_TEX_RING 3u
+
 typedef struct {
     brick_vm_t          *vm;
     brick_ui_config_t    ui_cfg;
     brick_stats_t        final_stats;
     brick_exit_reason_t  exit_reason;
     _Atomic bool         vm_finished;
+
+    /* VM-thread-private shadow copy for zero-lock identical-frame skip */
+    uint32_t            *shadow_pixels;
+    size_t               shadow_cap;
+    uint32_t             shadow_w;
+    uint32_t             shadow_h;
 
     /* Shared staging buffer between VM thread and Metal main thread */
     pthread_mutex_t      fb_lock;
@@ -191,8 +199,53 @@ static void ui_on_present_fb(void *user_data, const uint32_t *pixels,
         return;
     }
 
+    size_t count     = (size_t)width * (size_t)height;
+    size_t row_bytes = (size_t)width * sizeof(uint32_t);
+
+    if (count > st->shadow_cap) {
+        uint32_t *ns = (uint32_t *)realloc(st->shadow_pixels, count * sizeof(uint32_t));
+        if (!ns) {
+            return;
+        }
+        st->shadow_pixels = ns;
+        st->shadow_cap    = count;
+        st->shadow_w      = 0u;
+        st->shadow_h      = 0u;
+    }
+
+    bool size_changed = (width != st->shadow_w || height != st->shadow_h);
+    uint32_t min_y = height;
+    uint32_t max_y = 0u;
+
+    if (size_changed) {
+        for (uint32_t y = 0u; y < height; y++) {
+            memcpy(st->shadow_pixels + (size_t)y * width,
+                   pixels + (size_t)y * pitch_pixels,
+                   row_bytes);
+        }
+        st->shadow_w = width;
+        st->shadow_h = height;
+        min_y = 0u;
+        max_y = height - 1u;
+    } else {
+        for (uint32_t y = 0u; y < height; y++) {
+            const uint32_t *src_row = pixels + (size_t)y * pitch_pixels;
+            uint32_t *shd_row       = st->shadow_pixels + (size_t)y * width;
+            if (memcmp(shd_row, src_row, row_bytes) != 0) {
+                memcpy(shd_row, src_row, row_bytes);
+                if (y < min_y) {
+                    min_y = y;
+                }
+                max_y = y;
+            }
+        }
+        if (min_y > max_y) {
+            /* Frame is bit-identical to previous present: skip lock, upload, and GPU draw */
+            return;
+        }
+    }
+
     pthread_mutex_lock(&st->fb_lock);
-    size_t count = (size_t)width * (size_t)height;
     if (count > st->fb_cap) {
         uint32_t *nb = (uint32_t *)realloc(st->fb_pixels, count * sizeof(uint32_t));
         if (!nb) {
@@ -201,14 +254,19 @@ static void ui_on_present_fb(void *user_data, const uint32_t *pixels,
         }
         st->fb_pixels = nb;
         st->fb_cap    = count;
+        st->fb_w      = 0u;
+        st->fb_h      = 0u;
     }
-    for (uint32_t y = 0u; y < height; y++) {
-        memcpy(st->fb_pixels + (size_t)y * width,
-               pixels + (size_t)y * pitch_pixels,
-               (size_t)width * sizeof(uint32_t));
+    if (st->fb_w != width || st->fb_h != height) {
+        memcpy(st->fb_pixels, st->shadow_pixels, count * sizeof(uint32_t));
+        st->fb_w = width;
+        st->fb_h = height;
+    } else {
+        size_t span_rows = (size_t)(max_y - min_y + 1u);
+        memcpy(st->fb_pixels + (size_t)min_y * width,
+               st->shadow_pixels + (size_t)min_y * width,
+               span_rows * row_bytes);
     }
-    st->fb_w     = width;
-    st->fb_h     = height;
     st->fb_dirty = true;
     pthread_mutex_unlock(&st->fb_lock);
 }
@@ -241,7 +299,17 @@ static void *ui_vm_thread_main(void *arg) {
     id<MTLRenderPipelineState> _pipeline;
     id<MTLSamplerState> _samplerLinear;
     id<MTLSamplerState> _samplerNearest;
-    id<MTLTexture> _texture;
+
+    /* Triple-buffered linear shared textures prevent GPU/CPU races and AGX compression stalls */
+    id<MTLBuffer> _texBuffers[BRICK_TEX_RING];
+    id<MTLTexture> _textures[BRICK_TEX_RING];
+    NSUInteger _texRowBytes[BRICK_TEX_RING];
+    uint32_t _texW;
+    uint32_t _texH;
+    uint32_t _writeSlot;
+    int32_t _lastValidSlot;
+    dispatch_semaphore_t _inFlightSem;
+
     CAMetalLayer *_metalLayer;
 
     BOOL _captured;
@@ -258,14 +326,17 @@ static void *ui_vm_thread_main(void *arg) {
 
 @implementation BrickMetalView
 
-+ (Class)layerClass {
-    return [CAMetalLayer class];
+- (BOOL)isOpaque {
+    return YES;
 }
 
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = YES;
+    layer.pixelFormat          = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly      = YES;
+    layer.opaque               = YES;
+    layer.displaySyncEnabled   = YES;
+    layer.maximumDrawableCount = BRICK_TEX_RING;
     return layer;
 }
 
@@ -279,12 +350,22 @@ static void *ui_vm_thread_main(void *arg) {
     _captured      = NO;
     _mouseButtons  = 0u;
     _prevModFlags  = 0;
+    _texW          = 0u;
+    _texH          = 0u;
+    _writeSlot     = 0u;
+    _lastValidSlot = -1;
+    _inFlightSem   = dispatch_semaphore_create((long)BRICK_TEX_RING);
 
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
     [self setWantsLayer:YES];
     _metalLayer = (CAMetalLayer *)[self layer];
     _device = MTLCreateSystemDefaultDevice();
-    _metalLayer.device = _device;
-    _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    _metalLayer.device               = _device;
+    _metalLayer.pixelFormat          = MTLPixelFormatBGRA8Unorm;
+    _metalLayer.opaque               = YES;
+    _metalLayer.displaySyncEnabled   = YES;
+    _metalLayer.maximumDrawableCount = BRICK_TEX_RING;
+    [self updateDrawableSize];
 
     _queue = [_device newCommandQueue];
 
@@ -320,9 +401,78 @@ static void *ui_vm_thread_main(void *arg) {
     return self;
 }
 
+- (void)releaseTextureRing {
+    for (uint32_t i = 0u; i < BRICK_TEX_RING; i++) {
+        [_textures[i] release];
+        _textures[i] = nil;
+        [_texBuffers[i] release];
+        _texBuffers[i] = nil;
+        _texRowBytes[i] = 0u;
+    }
+    _texW          = 0u;
+    _texH          = 0u;
+    _writeSlot     = 0u;
+    _lastValidSlot = -1;
+}
+
+- (BOOL)ensureTexturesWidth:(uint32_t)w height:(uint32_t)h {
+    if (_texW == w && _texH == h && _textures[0] != nil) {
+        return YES;
+    }
+    [self releaseTextureRing];
+
+    NSUInteger align = [_device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+    if (align < 16u) {
+        align = 16u;
+    }
+    NSUInteger minRow     = (NSUInteger)w * 4u;
+    NSUInteger rowBytes   = (minRow + align - 1u) & ~(align - 1u);
+    NSUInteger totalBytes = rowBytes * (NSUInteger)h;
+
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:w
+                                                          height:h
+                                                       mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage       = MTLTextureUsageShaderRead;
+
+    for (uint32_t i = 0u; i < BRICK_TEX_RING; i++) {
+        id<MTLBuffer> buf  = [_device newBufferWithLength:totalBytes
+                                                  options:MTLResourceStorageModeShared];
+        id<MTLTexture> tex = buf
+            ? [buf newTextureWithDescriptor:td offset:0 bytesPerRow:rowBytes]
+            : nil;
+        NSUInteger stride = rowBytes;
+        if (!tex) {
+            [buf release];
+            buf    = nil;
+            stride = minRow;
+            tex    = [_device newTextureWithDescriptor:td];
+        }
+        if (!tex) {
+            [self releaseTextureRing];
+            return NO;
+        }
+        _texBuffers[i]  = buf;
+        _textures[i]    = tex;
+        _texRowBytes[i] = stride;
+    }
+
+    _texW          = w;
+    _texH          = h;
+    _writeSlot     = 0u;
+    _lastValidSlot = -1;
+    return YES;
+}
+
 - (void)dealloc {
     [self setCaptured:NO];
-    [_texture release];
+    [self releaseTextureRing];
+    if (_inFlightSem) {
+        dispatch_release(_inFlightSem);
+        _inFlightSem = NULL;
+    }
     [_samplerLinear release];
     [_samplerNearest release];
     [_pipeline release];
@@ -376,64 +526,126 @@ static void *ui_vm_thread_main(void *arg) {
     }
 }
 
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if ([self updateDrawableSize]) {
+        [self renderIfNeeded:YES];
+    }
+}
+
 - (void)viewDidChangeBackingProperties {
     [super viewDidChangeBackingProperties];
-    [self updateDrawableSize];
+    if ([self updateDrawableSize]) {
+        [self renderIfNeeded:YES];
+    }
 }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
-    [self updateDrawableSize];
-    [self renderIfNeeded:YES];
+    if ([self updateDrawableSize]) {
+        [self renderIfNeeded:YES];
+    }
 }
 
-- (void)updateDrawableSize {
+- (BOOL)updateDrawableSize {
+    if (!_metalLayer) {
+        return NO;
+    }
     CGFloat scale = self.window ? self.window.backingScaleFactor : 2.0;
+    if (scale < 1.0) {
+        scale = 1.0;
+    }
     NSSize sz = self.bounds.size;
     if (sz.width < 1.0) sz.width = 1.0;
     if (sz.height < 1.0) sz.height = 1.0;
-    _metalLayer.contentsScale = scale;
-    _metalLayer.drawableSize  = CGSizeMake(sz.width * scale, sz.height * scale);
+    CGSize want = CGSizeMake(round(sz.width * scale), round(sz.height * scale));
+    BOOL changed = NO;
+    if (fabs(_metalLayer.contentsScale - scale) > 1e-4) {
+        _metalLayer.contentsScale = scale;
+        changed = YES;
+    }
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, want)) {
+        _metalLayer.drawableSize = want;
+        changed = YES;
+    }
+    return changed;
 }
 
 - (void)renderIfNeeded:(BOOL)force {
-    if (!_pipeline || !_queue || !_metalLayer) {
+    if (!_pipeline || !_queue || !_metalLayer || !_inFlightSem) {
         return;
     }
 
-    uint32_t w = 0u, h = 0u;
-    BOOL needUpload = NO;
-
+    BOOL dirty = NO;
     pthread_mutex_lock(&_state->fb_lock);
-    w = _state->fb_w;
-    h = _state->fb_h;
-    if (_state->fb_dirty && _state->fb_pixels && w > 0u && h > 0u) {
-        if (!_texture || _texture.width != w || _texture.height != h) {
-            [_texture release];
-            MTLTextureDescriptor *td =
-                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                   width:w
-                                                                  height:h
-                                                               mipmapped:NO];
-            td.usage = MTLTextureUsageShaderRead;
-            _texture = [_device newTextureWithDescriptor:td];
-        }
-        if (_texture) {
-            MTLRegion reg = MTLRegionMake2D(0, 0, w, h);
-            [_texture replaceRegion:reg mipmapLevel:0 withBytes:_state->fb_pixels bytesPerRow:(NSUInteger)w * 4u];
-        }
-        _state->fb_dirty = false;
-        needUpload = YES;
-    }
+    dirty = _state->fb_dirty ? YES : NO;
     pthread_mutex_unlock(&_state->fb_lock);
 
-    if (!needUpload && !force) {
+    if (!dirty && (!force || _lastValidSlot < 0)) {
         return;
     }
+
+    /* Wait for an available texture/GPU slot without ever blocking the VM thread */
+    if (dispatch_semaphore_wait(_inFlightSem,
+                                dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+        return;
+    }
+
+    if (dirty) {
+        pthread_mutex_lock(&_state->fb_lock);
+        if (_state->fb_dirty && _state->fb_pixels && _state->fb_w > 0u && _state->fb_h > 0u) {
+            uint32_t fw = _state->fb_w;
+            uint32_t fh = _state->fb_h;
+            if ([self ensureTexturesWidth:fw height:fh]) {
+                uint32_t slot = _writeSlot;
+                id<MTLBuffer> buf = _texBuffers[slot];
+                if (buf) {
+                    uint8_t *dst       = (uint8_t *)[buf contents];
+                    NSUInteger dstPitch = _texRowBytes[slot];
+                    size_t srcPitch     = (size_t)fw * 4u;
+                    if (dstPitch == srcPitch) {
+                        memcpy(dst, _state->fb_pixels, srcPitch * (size_t)fh);
+                    } else {
+                        for (uint32_t y = 0u; y < fh; y++) {
+                            memcpy(dst + (size_t)y * dstPitch,
+                                   (const uint8_t *)_state->fb_pixels + (size_t)y * srcPitch,
+                                   srcPitch);
+                        }
+                    }
+                } else if (_textures[slot]) {
+                    MTLRegion reg = MTLRegionMake2D(0, 0, fw, fh);
+                    [_textures[slot] replaceRegion:reg
+                                       mipmapLevel:0
+                                         withBytes:_state->fb_pixels
+                                       bytesPerRow:(NSUInteger)fw * 4u];
+                }
+                _state->fb_dirty = false;
+                _lastValidSlot   = (int32_t)slot;
+                _writeSlot       = (slot + 1u) % BRICK_TEX_RING;
+            }
+        }
+        pthread_mutex_unlock(&_state->fb_lock);
+    }
+
+    if (_lastValidSlot < 0 || !_textures[_lastValidSlot] || _texW == 0u || _texH == 0u) {
+        dispatch_semaphore_signal(_inFlightSem);
+        return;
+    }
+
+    id<MTLTexture> tex = _textures[_lastValidSlot];
+    uint32_t w = _texW;
+    uint32_t h = _texH;
 
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
         if (!drawable) {
+            dispatch_semaphore_signal(_inFlightSem);
+            return;
+        }
+
+        id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+        if (!cmd) {
+            dispatch_semaphore_signal(_inFlightSem);
             return;
         }
 
@@ -443,29 +655,33 @@ static void *ui_vm_thread_main(void *arg) {
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         rpd.colorAttachments[0].clearColor  = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
 
-        id<MTLCommandBuffer> cmd = [_queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
 
-        if (_texture && w > 0u && h > 0u) {
-            float viewW = (float)drawable.texture.width;
-            float viewH = (float)drawable.texture.height;
-            float viewAspect = (viewH > 0.0f) ? (viewW / viewH) : 1.0f;
-            float texAspect  = (float)w / (float)h;
-            float scale[2]   = { 1.0f, 1.0f };
-            if (viewAspect > texAspect) {
-                scale[0] = texAspect / viewAspect;
-            } else if (viewAspect < texAspect) {
-                scale[1] = viewAspect / texAspect;
-            }
-
-            [enc setRenderPipelineState:_pipeline];
-            [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
-            [enc setFragmentTexture:_texture atIndex:0];
-            [enc setFragmentSamplerState:(_nearestFilter ? _samplerNearest : _samplerLinear) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        float viewW      = (float)drawable.texture.width;
+        float viewH      = (float)drawable.texture.height;
+        float viewAspect = (viewH > 0.0f) ? (viewW / viewH) : 1.0f;
+        float texAspect  = (float)w / (float)h;
+        float scale[2]   = { 1.0f, 1.0f };
+        if (viewAspect > texAspect) {
+            scale[0] = texAspect / viewAspect;
+        } else if (viewAspect < texAspect) {
+            scale[1] = viewAspect / texAspect;
         }
 
+        [enc setRenderPipelineState:_pipeline];
+        [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
+        [enc setFragmentTexture:tex atIndex:0];
+        [enc setFragmentSamplerState:(_nearestFilter ? _samplerNearest : _samplerLinear) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [enc endEncoding];
+
+        dispatch_semaphore_t sem = _inFlightSem;
+        dispatch_retain(sem);
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            dispatch_semaphore_signal(sem);
+            dispatch_release(sem);
+        }];
         [cmd presentDrawable:drawable];
         [cmd commit];
     }
@@ -814,6 +1030,7 @@ brick_exit_reason_t brick_ui_run(brick_vm_t *vm, const brick_ui_config_t *ui_cfg
 
     pthread_mutex_destroy(&st.fb_lock);
     free(st.fb_pixels);
+    free(st.shadow_pixels);
 
     if (stats_out) {
         *stats_out = st.final_stats;

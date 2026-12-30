@@ -109,6 +109,10 @@ typedef struct {
     uint64_t fb_present_count;
     uint32_t fb_width;
     uint32_t fb_height;
+
+    /* Host-updated lock-free pending counters (avoid empty poll HVCs) */
+    uint32_t input_pending;
+    uint32_t serial_rx_pending;
 } brick_shared_t;
 
 /* Mirrors CSM_INPUT_EVENT binary layout (5 x 32-bit = 20 bytes) */

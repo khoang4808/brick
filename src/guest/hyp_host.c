@@ -19,7 +19,15 @@ static uint8_t     g_hwmmu_vec_page[4096] __attribute__((section(".bss.page_alig
 typedef struct {
     brick_shared_t *sh;
     uint64_t        cntfrq;
+    uint64_t        last_stats_ns;
+    uint64_t        last_audio_flush_ns;
     CSM_BOOL        tso_active;
+
+    /* Guest-side PCM batch buffer (~5.3 ms at 48 kHz stereo) to avoid per-tick HVC storms */
+    CSM_S16         audio_buf[1024];
+    CSM_U32         audio_frames;
+    CSM_U32         audio_rate;
+    CSM_U32         audio_chans;
 } brick_guest_ctx_t;
 
 static brick_guest_ctx_t g_ctx;
@@ -101,8 +109,12 @@ static void hyp_present_fb(void *ctx, const CSM_U32 *pixels,
 }
 
 static CSM_U32 hyp_poll_input(void *ctx, CSM_INPUT_EVENT *events, CSM_U32 max_events) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
     if (!events || max_events == 0u) {
+        return 0u;
+    }
+    if (g && g->sh &&
+        __atomic_load_n(&g->sh->input_pending, __ATOMIC_ACQUIRE) == 0u) {
         return 0u;
     }
     return (CSM_U32)brick_hvc(BRICK_HVC_POLL_INPUT, (uint64_t)(uintptr_t)events,
@@ -115,7 +127,11 @@ static void hyp_serial_out(void *ctx, CSM_U8 byte) {
 }
 
 static CSM_BOOL hyp_serial_in(void *ctx, CSM_U8 *out_byte) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
+    if (g && g->sh &&
+        __atomic_load_n(&g->sh->serial_rx_pending, __ATOMIC_ACQUIRE) == 0u) {
+        return CSM_FALSE;
+    }
     uint64_t b = 0;
     uint64_t ok = brick_hvc(BRICK_HVC_SERIAL_IN, 0, 0, 0, 0, 0, &b);
     if (ok && out_byte) {
@@ -207,9 +223,89 @@ static void hyp_free_jit(void *ctx, void *ptr, CSM_SIZE bytes) {
     (void)bytes;
 }
 
+static void hyp_audio_flush(brick_guest_ctx_t *g, uint64_t now_ns) {
+    if (!g || g->audio_frames == 0u || g->audio_chans == 0u) {
+        return;
+    }
+    brick_hvc(BRICK_HVC_AUDIO_PCM, (uint64_t)(uintptr_t)g->audio_buf,
+              (uint64_t)g->audio_frames, (uint64_t)g->audio_rate,
+              (uint64_t)g->audio_chans, 0, NULL);
+    g->audio_frames        = 0u;
+    g->last_audio_flush_ns = now_ns;
+}
+
+static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
+    if (!g_machine.Cpu.Halted || g_machine.MaxSteps != 0ULL || !g_machine.Running) {
+        return 0ULL;
+    }
+    /* Never sleep while spinning inside CsmDevLock */
+    if (__atomic_load_n(&g_machine.DevLockOwner, __ATOMIC_RELAXED) != 0u) {
+        return 0ULL;
+    }
+    /* Never sleep if BSP already has an NMI or deliverable IRQ waiting for CoreServiceInterrupts */
+    if (__atomic_load_n(&g_machine.BspPendingNmi, __ATOMIC_ACQUIRE) != 0u) {
+        return 0ULL;
+    }
+    if ((g_machine.Cpu.Rflags & X86_FLAG_IF) != 0ULL && g_machine.Cpu.InhibitIrq == 0u) {
+        if (__atomic_load_n(&g_machine.Cpu.LapicIrrMaxVec, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&g_machine.Cpu.IrqCheckPending, __ATOMIC_ACQUIRE) != 0u ||
+            (g_machine.Pic.Master.Irr & (CSM_U8)~g_machine.Pic.Master.Imr) != 0u ||
+            (g_machine.Pic.Slave.Irr  & (CSM_U8)~g_machine.Pic.Slave.Imr)  != 0u) {
+            return 0ULL;
+        }
+    }
+    /* Never sleep if host input or serial RX is waiting */
+    if (g && g->sh &&
+        (__atomic_load_n(&g->sh->input_pending, __ATOMIC_ACQUIRE) != 0u ||
+         __atomic_load_n(&g->sh->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u)) {
+        return 0ULL;
+    }
+    /* Never sleep while an AHCI deferred completion (40 us) is pending */
+    for (CSM_U32 p = 0u; p < CSM_AHCI_PORTS; p++) {
+        if (__atomic_load_n(&g_machine.Ahci.Ports[p].PendingCi, __ATOMIC_ACQUIRE) != 0u) {
+            return 0ULL;
+        }
+    }
+    /* Never sleep if any running AP vCPU is actively executing (keep IPI + device tick latency <1 us) */
+    for (CSM_U32 v = 1u; v < g_machine.NumVcpus; v++) {
+        CSM_AP_VCPU *ap = CsmGetApVcpu(&g_machine, v);
+        if (ap &&
+            __atomic_load_n(&ap->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
+            __atomic_load_n(&ap->Cpu.Halted, __ATOMIC_ACQUIRE) == 0u) {
+            return 0ULL;
+        }
+    }
+    /* Never sleep past the 60 Hz display present deadline */
+    static const uint64_t kFrameNs = 16666667ULL;
+    if (now_ns >= g_machine.LastPresentNs && (now_ns - g_machine.LastPresentNs) >= kFrameNs) {
+        return 0ULL;
+    }
+
+    /* All vCPUs are idle in HLT with no pending IRQs/IPIs/AHCI/input: clamp to earliest BSP timer */
+    uint64_t sleep_ns = 250000ULL; /* 250 us cap for snappy SMP wakeups */
+    if (g_machine.Lapic.TimerInit != 0u && g_machine.Lapic.TimerPeriodNs != 0ULL) {
+        uint64_t dl = g_machine.Lapic.TimerStartNs + g_machine.Lapic.TimerPeriodNs;
+        if (dl <= now_ns) {
+            return 0ULL;
+        }
+        uint64_t rem = dl - now_ns;
+        if (rem < sleep_ns) {
+            sleep_ns = rem;
+        }
+    }
+    if (sleep_ns < 50000ULL) {
+        return 0ULL;
+    }
+    return sleep_ns / 1000ULL;
+}
+
 static void hyp_bsp_service(void *ctx) {
     brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
-    if (g && g->sh) {
+    uint64_t now_ns = hyp_get_ticks_ns(g);
+
+    /* Throttle shared HUD telemetry writes to 20 Hz to avoid cross-core cache bouncing on Ap->Cpu.InsnCount */
+    if (g && g->sh && (now_ns - g->last_stats_ns >= 50000000ULL)) {
+        g->last_stats_ns         = now_ns;
         g->sh->guest_total_insns = CsmTotalInsnCount(&g_machine);
         g->sh->guest_rip         = g_machine.Cpu.Rip;
         CsmHwMmuGetStats(&g_machine.Cpu,
@@ -218,9 +314,18 @@ static void hyp_bsp_service(void *ctx) {
                          &g->sh->hwmmu_bails,
                          &g->sh->hwmmu_cr3_switches);
     }
-    /* When guest BSP is idle in HLT (and not a bounded MaxSteps run), sleep briefly to save host CPU */
-    if (g_machine.Cpu.Halted && g_machine.MaxSteps == 0ULL) {
-        brick_hvc(BRICK_HVC_YIELD, 500ULL, 0, 0, 0, 0, NULL);
+
+    /* Flush any partial guest audio batch every ~8 ms when not spinning on DevLock */
+    if (g && g->audio_frames > 0u &&
+        __atomic_load_n(&g_machine.DevLockOwner, __ATOMIC_RELAXED) == 0u &&
+        (now_ns - g->last_audio_flush_ns >= 8000000ULL)) {
+        hyp_audio_flush(g, now_ns);
+    }
+
+    uint64_t sleep_us = hyp_bsp_idle_sleep_us(g, now_ns);
+    if (sleep_us > 0ULL) {
+        hyp_audio_flush(g, now_ns);
+        brick_hvc(BRICK_HVC_YIELD, sleep_us, 0, 0, 0, 0, NULL);
     }
 }
 
@@ -230,12 +335,49 @@ static void hyp_bsp_service(void *ctx) {
 
 static void hyp_audio_out_pcm(void *ctx, const CSM_S16 *samples, CSM_U32 frame_count,
                               CSM_U32 sample_rate_hz, CSM_U32 channels) {
-    (void)ctx;
-    if (!samples || frame_count == 0u || channels == 0u) {
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
+    if (!samples || frame_count == 0u || channels == 0u || channels > 8u) {
         return;
     }
-    brick_hvc(BRICK_HVC_AUDIO_PCM, (uint64_t)(uintptr_t)samples,
-              (uint64_t)frame_count, (uint64_t)sample_rate_hz, (uint64_t)channels, 0, NULL);
+    if (!g) {
+        brick_hvc(BRICK_HVC_AUDIO_PCM, (uint64_t)(uintptr_t)samples,
+                  (uint64_t)frame_count, (uint64_t)sample_rate_hz, (uint64_t)channels, 0, NULL);
+        return;
+    }
+
+    CSM_U32 max_batch_frames = (CSM_U32)(sizeof(g->audio_buf) / sizeof(g->audio_buf[0])) / channels;
+    if (max_batch_frames > 256u) {
+        max_batch_frames = 256u;
+    }
+
+    if (g->audio_frames > 0u &&
+        (g->audio_rate != sample_rate_hz || g->audio_chans != channels)) {
+        hyp_audio_flush(g, hyp_get_ticks_ns(g));
+    }
+    g->audio_rate  = sample_rate_hz;
+    g->audio_chans = channels;
+
+    if (frame_count >= max_batch_frames) {
+        uint64_t now_ns = hyp_get_ticks_ns(g);
+        hyp_audio_flush(g, now_ns);
+        brick_hvc(BRICK_HVC_AUDIO_PCM, (uint64_t)(uintptr_t)samples,
+                  (uint64_t)frame_count, (uint64_t)sample_rate_hz, (uint64_t)channels, 0, NULL);
+        g->last_audio_flush_ns = now_ns;
+        return;
+    }
+
+    if (g->audio_frames + frame_count > max_batch_frames) {
+        hyp_audio_flush(g, hyp_get_ticks_ns(g));
+    }
+    CSM_SIZE dst_off = (CSM_SIZE)g->audio_frames * (CSM_SIZE)channels;
+    CSM_SIZE n_samp  = (CSM_SIZE)frame_count * (CSM_SIZE)channels;
+    for (CSM_SIZE i = 0u; i < n_samp; i++) {
+        g->audio_buf[dst_off + i] = samples[i];
+    }
+    g->audio_frames += frame_count;
+    if (g->audio_frames >= max_batch_frames) {
+        hyp_audio_flush(g, hyp_get_ticks_ns(g));
+    }
 }
 
 static CSM_BOOL hyp_net_tx(void *ctx, const CSM_U8 *frame, CSM_U32 len) {

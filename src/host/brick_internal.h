@@ -43,6 +43,10 @@ typedef struct {
     uint32_t            serial_head;
     uint32_t            serial_tail;
     uint32_t            serial_count;
+
+    /* Optional pointers into guest-visible brick_shared_t for zero-HVC empty checks */
+    uint32_t           *shared_input_pending;
+    uint32_t           *shared_serial_pending;
 } brick_input_t;
 
 typedef struct brick_audio brick_audio_t;
@@ -56,6 +60,9 @@ struct brick_vm {
     pthread_t          ap_threads[BRICK_MAX_VCPUS];
     bool               ap_spawned[BRICK_MAX_VCPUS];
     pthread_mutex_t    io_lock;
+    pthread_mutex_t    yield_lock;
+    pthread_cond_t     yield_cv;
+    uint64_t           yield_seq;
     _Atomic bool       stop_requested;
     _Atomic bool       running;
 
@@ -113,10 +120,14 @@ bool brick_fb_write_ppm(const brick_vm_t *vm, const char *path);
 /* input.c */
 void     brick_input_init(brick_input_t *in);
 void     brick_input_destroy(brick_input_t *in);
+void     brick_input_bind_shared(brick_input_t *in, uint32_t *input_pending, uint32_t *serial_pending);
 void     brick_input_push(brick_input_t *in, const brick_input_event_t *ev);
 uint32_t brick_input_pop(brick_input_t *in, brick_input_event_t *out, uint32_t max_events);
 void     brick_input_push_serial(brick_input_t *in, uint8_t byte);
 bool     brick_input_pop_serial(brick_input_t *in, uint8_t *out_byte);
+
+/* vm_hv.c */
+void     brick_vm_wake_yield(brick_vm_t *vm);
 
 /* audio_ca.c */
 brick_audio_t *brick_audio_create(void);

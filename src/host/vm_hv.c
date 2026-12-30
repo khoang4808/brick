@@ -213,6 +213,16 @@ static void dump_vcpu_crash(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu, co
     pthread_mutex_unlock(&vm->io_lock);
 }
 
+void brick_vm_wake_yield(brick_vm_t *vm) {
+    if (!vm) {
+        return;
+    }
+    pthread_mutex_lock(&vm->yield_lock);
+    vm->yield_seq++;
+    pthread_cond_broadcast(&vm->yield_cv);
+    pthread_mutex_unlock(&vm->yield_lock);
+}
+
 static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
                        brick_exit_reason_t *exit_out);
 
@@ -506,8 +516,21 @@ static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
         }
 
         case BRICK_HVC_YIELD:
-            if (a1 > 0ULL && a1 <= 50000ULL) {
-                usleep((useconds_t)a1);
+            if (a1 > 0ULL && a1 <= 50000ULL &&
+                !atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
+                pthread_mutex_lock(&vm->yield_lock);
+                bool has_pending_io =
+                    (vm->shared &&
+                     (__atomic_load_n(&vm->shared->input_pending, __ATOMIC_ACQUIRE) != 0u ||
+                      __atomic_load_n(&vm->shared->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u));
+                if (!has_pending_io &&
+                    !atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
+                    struct timespec rel;
+                    rel.tv_sec  = (time_t)(a1 / 1000000ULL);
+                    rel.tv_nsec = (long)((a1 % 1000000ULL) * 1000ULL);
+                    pthread_cond_timedwait_relative_np(&vm->yield_cv, &vm->yield_lock, &rel);
+                }
+                pthread_mutex_unlock(&vm->yield_lock);
             }
             break;
 
@@ -540,6 +563,8 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     vm->disks[0].fd = -1;
     vm->disks[1].fd = -1;
     pthread_mutex_init(&vm->io_lock, NULL);
+    pthread_mutex_init(&vm->yield_lock, NULL);
+    pthread_cond_init(&vm->yield_cv, NULL);
     brick_input_init(&vm->input);
 
     if (cfg->fb_ppm_path && cfg->fb_ppm_path[0] != '\0') {
@@ -696,7 +721,9 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     sh->disable_audio     = cfg->enable_audio ? 0u : 1u;
     sh->disable_nic       = (cfg->net_mode == BRICK_NET_NONE) ? 1u : 0u;
     sh->disable_pxe       = (cfg->net_mode == BRICK_NET_NONE) ? 1u : 0u;
+    sh->disable_usb       = 0u;
     sh->disable_ide       = disable_ide ? 1u : 0u;
+    brick_input_bind_shared(&vm->input, &sh->input_pending, &sh->serial_rx_pending);
 
     vm->boot_mach_time = mach_absolute_time();
     return vm;
@@ -820,6 +847,7 @@ void brick_vm_stop(brick_vm_t *vm) {
         return;
     }
     atomic_store_explicit(&vm->stop_requested, true, memory_order_release);
+    brick_vm_wake_yield(vm);
     if (atomic_load_explicit(&vm->running, memory_order_acquire)) {
         hv_vcpu_t list[BRICK_MAX_VCPUS];
         uint32_t cnt = 0u;
@@ -848,9 +876,12 @@ void brick_vm_destroy(brick_vm_t *vm) {
         hv_vm_destroy();
         vm->vm_created = false;
     }
+    brick_input_bind_shared(&vm->input, NULL, NULL);
     brick_disk_close(&vm->disks[0]);
     brick_disk_close(&vm->disks[1]);
     brick_input_destroy(&vm->input);
+    pthread_cond_destroy(&vm->yield_cv);
+    pthread_mutex_destroy(&vm->yield_lock);
     pthread_mutex_destroy(&vm->io_lock);
     free(vm->last_fb);
     free(vm);

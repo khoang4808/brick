@@ -18,6 +18,22 @@ void brick_input_destroy(brick_input_t *in) {
     pthread_mutex_destroy(&in->lock);
 }
 
+void brick_input_bind_shared(brick_input_t *in, uint32_t *input_pending, uint32_t *serial_pending) {
+    if (!in) {
+        return;
+    }
+    pthread_mutex_lock(&in->lock);
+    in->shared_input_pending  = input_pending;
+    in->shared_serial_pending = serial_pending;
+    if (input_pending) {
+        __atomic_store_n(input_pending, in->count, __ATOMIC_RELEASE);
+    }
+    if (serial_pending) {
+        __atomic_store_n(serial_pending, in->serial_count, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&in->lock);
+}
+
 void brick_input_push(brick_input_t *in, const brick_input_event_t *ev) {
     if (!in || !ev) {
         return;
@@ -45,6 +61,9 @@ void brick_input_push(brick_input_t *in, const brick_input_event_t *ev) {
     in->ring[in->tail] = *ev;
     in->tail = (in->tail + 1u) % BRICK_INPUT_RING_CAP;
     in->count++;
+    if (in->shared_input_pending) {
+        __atomic_store_n(in->shared_input_pending, in->count, __ATOMIC_RELEASE);
+    }
 
     pthread_mutex_unlock(&in->lock);
 }
@@ -60,6 +79,9 @@ uint32_t brick_input_pop(brick_input_t *in, brick_input_event_t *out, uint32_t m
         in->head = (in->head + 1u) % BRICK_INPUT_RING_CAP;
         in->count--;
     }
+    if (in->shared_input_pending) {
+        __atomic_store_n(in->shared_input_pending, in->count, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&in->lock);
     return n;
 }
@@ -73,6 +95,9 @@ void brick_input_push_serial(brick_input_t *in, uint8_t byte) {
         in->serial_ring[in->serial_tail] = byte;
         in->serial_tail = (in->serial_tail + 1u) % BRICK_SERIAL_RING_CAP;
         in->serial_count++;
+        if (in->shared_serial_pending) {
+            __atomic_store_n(in->shared_serial_pending, in->serial_count, __ATOMIC_RELEASE);
+        }
     }
     pthread_mutex_unlock(&in->lock);
 }
@@ -83,12 +108,18 @@ bool brick_input_pop_serial(brick_input_t *in, uint8_t *out_byte) {
     }
     pthread_mutex_lock(&in->lock);
     if (in->serial_count == 0u) {
+        if (in->shared_serial_pending) {
+            __atomic_store_n(in->shared_serial_pending, 0u, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&in->lock);
         return false;
     }
     *out_byte = in->serial_ring[in->serial_head];
     in->serial_head = (in->serial_head + 1u) % BRICK_SERIAL_RING_CAP;
     in->serial_count--;
+    if (in->shared_serial_pending) {
+        __atomic_store_n(in->shared_serial_pending, in->serial_count, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&in->lock);
     return true;
 }
@@ -105,6 +136,7 @@ void brick_vm_push_key(brick_vm_t *vm, uint16_t scancode, uint8_t ascii, bool do
     ev.param3 = 0;
     ev.param4 = 0;
     brick_input_push(&vm->input, &ev);
+    brick_vm_wake_yield(vm);
 }
 
 void brick_vm_push_mouse(brick_vm_t *vm, int32_t dx, int32_t dy, uint8_t buttons, int32_t wheel) {
@@ -118,6 +150,7 @@ void brick_vm_push_mouse(brick_vm_t *vm, int32_t dx, int32_t dy, uint8_t buttons
     ev.param3 = (int32_t)(buttons & 0x07u);
     ev.param4 = wheel;
     brick_input_push(&vm->input, &ev);
+    brick_vm_wake_yield(vm);
 }
 
 void brick_vm_push_serial_in(brick_vm_t *vm, uint8_t byte) {
@@ -125,6 +158,7 @@ void brick_vm_push_serial_in(brick_vm_t *vm, uint8_t byte) {
         return;
     }
     brick_input_push_serial(&vm->input, byte);
+    brick_vm_wake_yield(vm);
 }
 
 void brick_vm_push_exit_request(brick_vm_t *vm) {
@@ -133,4 +167,5 @@ void brick_vm_push_exit_request(brick_vm_t *vm) {
     }
     brick_input_event_t ev = { BRICK_INPUT_EXIT_REQUEST, 0, 0, 0, 0 };
     brick_input_push(&vm->input, &ev);
+    brick_vm_wake_yield(vm);
 }
