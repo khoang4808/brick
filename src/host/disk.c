@@ -11,6 +11,34 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+bool brick_disk_create_raw(const char *path, uint64_t size_mb, char *err, size_t err_cap) {
+    if (!path || path[0] == '\0' || size_mb == 0ULL) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "invalid disk path or size");
+        }
+        return false;
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "create('%s') failed: %s", path, strerror(errno));
+        }
+        return false;
+    }
+    off_t bytes = (off_t)(size_mb << 20);
+    if (ftruncate(fd, bytes) != 0) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "ftruncate('%s', %llu MiB) failed: %s",
+                     path, (unsigned long long)size_mb, strerror(errno));
+        }
+        close(fd);
+        unlink(path);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
 bool brick_disk_open(brick_disk_t *d, const char *path, bool writable,
                      char *err, size_t err_cap) {
     memset(d, 0, sizeof(*d));

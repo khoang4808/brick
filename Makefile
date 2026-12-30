@@ -22,9 +22,12 @@ GUEST_CFLAGS := --target=aarch64-none-elf -march=armv8.4-a \
 
 GUEST_ASFLAGS := --target=aarch64-none-elf -march=armv8.4-a -g -Iinclude
 
-HOST_CFLAGS  := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
-                -Iinclude -Isrc/host
-HOST_LDFLAGS := -framework Hypervisor
+HOST_CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+                 -Iinclude -Isrc/host
+HOST_OBJCFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter \
+                  -Iinclude -Isrc/host
+HOST_LDFLAGS  := -framework Hypervisor -framework AudioToolbox -framework vmnet \
+                 -framework AppKit -framework Metal -framework QuartzCore -framework Carbon
 
 CSM_SRCS := \
 	third_party/aurora_csm/AuroraCsmAcpi.c \
@@ -57,9 +60,13 @@ HOST_LIB_SRCS := \
 	src/host/mem.c \
 	src/host/disk.c \
 	src/host/fb_ppm.c \
+	src/host/input.c \
+	src/host/audio_ca.c \
+	src/host/net_vmnet.c \
 	src/host/vm_hv.c
 
 HOST_LIB_OBJS := $(patsubst %.c,$(HOST_OBJ)/%.o,$(HOST_LIB_SRCS))
+UI_OBJ        := $(HOST_OBJ)/src/host/ui_metal.o
 CLI_OBJ       := $(HOST_OBJ)/src/cli/main.o
 
 .PHONY: all clean test-isos test
@@ -85,12 +92,16 @@ $(HOST_OBJ)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
 
+$(HOST_OBJ)/%.o: %.m
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_OBJCFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/libbrick.a: $(HOST_LIB_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_AR) rcs $@ $(HOST_LIB_OBJS)
 
-$(BUILD_DIR)/brick: $(CLI_OBJ) $(BUILD_DIR)/libbrick.a entitlements/brick.entitlements
-	$(HOST_CC) $(HOST_CFLAGS) $(CLI_OBJ) $(BUILD_DIR)/libbrick.a $(HOST_LDFLAGS) -o $@
+$(BUILD_DIR)/brick: $(CLI_OBJ) $(UI_OBJ) $(BUILD_DIR)/libbrick.a entitlements/brick.entitlements
+	$(HOST_CC) $(HOST_CFLAGS) $(CLI_OBJ) $(UI_OBJ) $(BUILD_DIR)/libbrick.a $(HOST_LDFLAGS) -o $@
 	$(CODESIGN) --sign - --entitlements entitlements/brick.entitlements --force $@
 
 test-isos:
@@ -98,10 +109,12 @@ test-isos:
 	python3 tools/build_e2e_isos.py $(BUILD_DIR)/isos
 
 test: all test-isos
-	@echo "=== Running E2E Legacy BIOS -> 64-bit Long Mode ISO ==="
-	$(BUILD_DIR)/brick --iso $(BUILD_DIR)/isos/e2e-legacy-csm.iso --ram 256 --boot bios --fb-ppm $(BUILD_DIR)/legacy.ppm -v
-	@echo "=== Running E2E UEFI x64 ISO ==="
-	$(BUILD_DIR)/brick --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 256 --boot uefi --fb-ppm $(BUILD_DIR)/uefi.ppm -v
+	@echo "=== Running E2E Legacy BIOS -> 64-bit Long Mode ISO (headless) ==="
+	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-legacy-csm.iso --ram 256 --boot bios --fb-ppm $(BUILD_DIR)/legacy.ppm -v
+	@echo "=== Running E2E UEFI x64 ISO (headless) ==="
+	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 256 --boot uefi --fb-ppm $(BUILD_DIR)/uefi.ppm -v
+	@echo "=== Running E2E UEFI x64 ISO (4 GiB RAM, --ipa-4k, --no-audio) ==="
+	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 4096 --boot uefi --ipa-4k --no-audio -v
 
 clean:
 	rm -rf $(BUILD_DIR)

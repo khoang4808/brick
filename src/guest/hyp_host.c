@@ -9,6 +9,9 @@
 #include <brick/abi.h>
 #include "AuroraCsmMachine.h"
 
+_Static_assert(sizeof(brick_input_event_t) == sizeof(CSM_INPUT_EVENT),
+               "brick_input_event_t must match CSM_INPUT_EVENT layout");
+
 /* Embedded CSM machine instance and 4 KiB RWX HWMMU vector page (near OrigVbar) */
 static CSM_MACHINE g_machine;
 static uint8_t     g_hwmmu_vec_page[4096] __attribute__((section(".bss.page_aligned"), aligned(4096)));
@@ -88,6 +91,10 @@ static void hyp_present_fb(void *ctx, const CSM_U32 *pixels,
     }
     if (g && g->sh) {
         g->sh->fb_present_count++;
+        g->sh->fb_width          = width;
+        g->sh->fb_height         = height;
+        g->sh->guest_total_insns = CsmTotalInsnCount(&g_machine);
+        g->sh->guest_rip         = g_machine.Cpu.Rip;
     }
     brick_hvc(BRICK_HVC_PRESENT_FB, (uint64_t)(uintptr_t)pixels,
               (uint64_t)width, (uint64_t)height, (uint64_t)pitch_pixels, 0, NULL);
@@ -200,6 +207,67 @@ static void hyp_free_jit(void *ctx, void *ptr, CSM_SIZE bytes) {
     (void)bytes;
 }
 
+static void hyp_bsp_service(void *ctx) {
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
+    if (g && g->sh) {
+        g->sh->guest_total_insns = CsmTotalInsnCount(&g_machine);
+        g->sh->guest_rip         = g_machine.Cpu.Rip;
+    }
+    /* When guest BSP is idle in HLT (and not a bounded MaxSteps run), sleep briefly to save host CPU */
+    if (g_machine.Cpu.Halted && g_machine.MaxSteps == 0ULL) {
+        brick_hvc(BRICK_HVC_YIELD, 500ULL, 0, 0, 0, 0, NULL);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Audio & Network Host Callbacks
+ * ------------------------------------------------------------------------- */
+
+static void hyp_audio_out_pcm(void *ctx, const CSM_S16 *samples, CSM_U32 frame_count,
+                              CSM_U32 sample_rate_hz, CSM_U32 channels) {
+    (void)ctx;
+    if (!samples || frame_count == 0u || channels == 0u) {
+        return;
+    }
+    brick_hvc(BRICK_HVC_AUDIO_PCM, (uint64_t)(uintptr_t)samples,
+              (uint64_t)frame_count, (uint64_t)sample_rate_hz, (uint64_t)channels, 0, NULL);
+}
+
+static CSM_BOOL hyp_net_tx(void *ctx, const CSM_U8 *frame, CSM_U32 len) {
+    (void)ctx;
+    if (!frame || len == 0u) {
+        return CSM_FALSE;
+    }
+    return brick_hvc(BRICK_HVC_NET_TX, (uint64_t)(uintptr_t)frame,
+                     (uint64_t)len, 0, 0, 0, NULL) ? CSM_TRUE : CSM_FALSE;
+}
+
+static CSM_U32 hyp_net_rx(void *ctx, CSM_U8 *out_frame, CSM_U32 max_len) {
+    (void)ctx;
+    if (!out_frame || max_len == 0u) {
+        return 0u;
+    }
+    return (CSM_U32)brick_hvc(BRICK_HVC_NET_RX, (uint64_t)(uintptr_t)out_frame,
+                              (uint64_t)max_len, 0, 0, 0, NULL);
+}
+
+static CSM_BOOL hyp_net_link_up(void *ctx) {
+    (void)ctx;
+    return brick_hvc(BRICK_HVC_NET_INFO, 0, 0, 0, 0, 0, NULL) ? CSM_TRUE : CSM_FALSE;
+}
+
+static void hyp_net_get_mac(void *ctx, CSM_U8 out_mac[6]) {
+    (void)ctx;
+    if (!out_mac) {
+        return;
+    }
+    uint64_t mac_lo = 0;
+    (void)brick_hvc(BRICK_HVC_NET_INFO, 0, 0, 0, 0, 0, &mac_lo);
+    for (int i = 0; i < 6; i++) {
+        out_mac[i] = (CSM_U8)((mac_lo >> (i * 8)) & 0xFFu);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Guest EL1 Main Entry Point (called from boot_el1.S with MMU enabled)
  * ------------------------------------------------------------------------- */
@@ -243,6 +311,7 @@ void brick_guest_main(uint64_t vcpu_id) {
     ops.FreeJit         = hyp_free_jit;
     ops.FlushICache     = NULL;  /* Uses AuroraCsmJitA64 inline dc cvau + ic ivau */
     ops.JitWriteProtect = NULL;  /* Guest EL1 TTBR0 is identity-mapped RWX */
+    ops.BspService      = hyp_bsp_service;
     ops.NumVcpus        = (sh->num_vcpus >= 1u && sh->num_vcpus <= BRICK_MAX_VCPUS)
                             ? sh->num_vcpus : 1u;
     ops.BootDeviceOrder = (CSM_U8)sh->boot_device_order;
@@ -250,6 +319,19 @@ void brick_guest_main(uint64_t vcpu_id) {
     ops.DisablePxe      = (CSM_U8)sh->disable_pxe;
     ops.DisableAudio    = (CSM_U8)sh->disable_audio;
     ops.DisableUsb      = (CSM_U8)sh->disable_usb;
+
+    if (!sh->disable_audio) {
+        ops.Audio.Ctx         = &g_ctx;
+        ops.Audio.AudioOutPcm = hyp_audio_out_pcm;
+    }
+    if (!sh->disable_nic) {
+        ops.Net.Ctx        = &g_ctx;
+        ops.Net.NetTx      = hyp_net_tx;
+        ops.Net.NetRx      = hyp_net_rx;
+        ops.Net.NetLinkUp  = hyp_net_link_up;
+        ops.Net.NetGetMac  = hyp_net_get_mac;
+        ops.Net.GetTicksNs = hyp_get_ticks_ns;
+    }
 
     if (sh->enable_hwmmu != 0u && sh->hwmmu_stride >= CsmHwMmuRequiredArenaBytes()) {
         ops.HwMmuVecPage    = g_hwmmu_vec_page;

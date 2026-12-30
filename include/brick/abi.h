@@ -106,7 +106,26 @@ typedef struct {
     uint64_t hwmmu_bails;
     uint64_t hwmmu_cr3_switches;
     uint64_t fb_present_count;
+    uint32_t fb_width;
+    uint32_t fb_height;
 } brick_shared_t;
+
+/* Mirrors CSM_INPUT_EVENT binary layout (5 x 32-bit = 20 bytes) */
+enum {
+    BRICK_INPUT_NONE         = 0u,
+    BRICK_INPUT_KEY_DOWN     = 1u,
+    BRICK_INPUT_KEY_UP       = 2u,
+    BRICK_INPUT_MOUSE_MOVE   = 3u,
+    BRICK_INPUT_EXIT_REQUEST = 4u,
+};
+
+typedef struct {
+    uint32_t kind;
+    int32_t  param1;
+    int32_t  param2;
+    int32_t  param3;
+    int32_t  param4;
+} brick_input_event_t;
 
 /*
  * HVC #0 Hypercall Numbers (passed in X0; arguments in X1..X5; return in X0..X1)

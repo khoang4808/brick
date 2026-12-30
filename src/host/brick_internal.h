@@ -12,8 +12,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-#define BRICK_MAX_MEM_REGIONS 8u
-#define BRICK_ALIGN_2M        (2ULL << 20)
+#define BRICK_MAX_MEM_REGIONS   8u
+#define BRICK_ALIGN_2M          (2ULL << 20)
+#define BRICK_INPUT_RING_CAP    256u
+#define BRICK_SERIAL_RING_CAP   256u
 
 typedef struct {
     uint64_t ipa;
@@ -29,6 +31,22 @@ typedef struct {
     uint64_t size;
     bool     writable;
 } brick_disk_t;
+
+typedef struct {
+    pthread_mutex_t     lock;
+    brick_input_event_t ring[BRICK_INPUT_RING_CAP];
+    uint32_t            head;
+    uint32_t            tail;
+    uint32_t            count;
+
+    uint8_t             serial_ring[BRICK_SERIAL_RING_CAP];
+    uint32_t            serial_head;
+    uint32_t            serial_tail;
+    uint32_t            serial_count;
+} brick_input_t;
+
+typedef struct brick_audio brick_audio_t;
+typedef struct brick_net   brick_net_t;
 
 struct brick_vm {
     brick_config_t     cfg;
@@ -49,7 +67,12 @@ struct brick_vm {
     /* Backing block devices (0 = CD-ROM ISO, 1 = HDD) */
     brick_disk_t       disks[2];
 
-    /* Latest framebuffer copy for Phase 1 PPM snapshot */
+    /* Input, Audio, and Networking backends */
+    brick_input_t      input;
+    brick_audio_t     *audio;
+    brick_net_t       *net;
+
+    /* Latest framebuffer copy for PPM snapshot */
     uint32_t          *last_fb;
     size_t             last_fb_cap;
     uint32_t           last_fb_w;
@@ -58,7 +81,8 @@ struct brick_vm {
 
     /* Runtime stats */
     bool               tso_active;
-    uint64_t           hvc_count;
+    _Atomic uint64_t   hvc_count;
+    double             run_start_sec;
     uint64_t           boot_mach_time;
     uint64_t           guest_panic_code;
 };
@@ -83,5 +107,28 @@ bool     brick_disk_write(const brick_disk_t *d, uint64_t off, uint32_t len, con
 void brick_fb_capture(brick_vm_t *vm, const uint32_t *pixels,
                       uint32_t w, uint32_t h, uint32_t pitch_pixels);
 bool brick_fb_write_ppm(const brick_vm_t *vm, const char *path);
+
+/* input.c */
+void     brick_input_init(brick_input_t *in);
+void     brick_input_destroy(brick_input_t *in);
+void     brick_input_push(brick_input_t *in, const brick_input_event_t *ev);
+uint32_t brick_input_pop(brick_input_t *in, brick_input_event_t *out, uint32_t max_events);
+void     brick_input_push_serial(brick_input_t *in, uint8_t byte);
+bool     brick_input_pop_serial(brick_input_t *in, uint8_t *out_byte);
+
+/* audio_ca.c */
+brick_audio_t *brick_audio_create(void);
+void           brick_audio_destroy(brick_audio_t *a);
+void           brick_audio_write_pcm(brick_audio_t *a, const int16_t *samples,
+                                     uint32_t frame_count, uint32_t sample_rate_hz,
+                                     uint32_t channels);
+
+/* net_vmnet.c */
+brick_net_t *brick_net_create(brick_net_mode_t mode, bool verbose);
+void         brick_net_destroy(brick_net_t *n);
+bool         brick_net_link_up(const brick_net_t *n);
+void         brick_net_get_mac(const brick_net_t *n, uint8_t mac[6]);
+bool         brick_net_tx(brick_net_t *n, const uint8_t *frame, uint32_t len);
+uint32_t     brick_net_rx(brick_net_t *n, uint8_t *out_frame, uint32_t max_len);
 
 #endif /* BRICK_INTERNAL_H_ */

@@ -46,6 +46,8 @@ void brick_config_init(brick_config_t *cfg) {
     cfg->enable_tso   = true;
     cfg->enable_jit   = true;
     cfg->enable_hwmmu = true;
+    cfg->enable_audio = true;
+    cfg->net_mode     = BRICK_NET_NONE;
     cfg->use_4kb_ipa  = false;
     cfg->verbose_log  = false;
 }
@@ -65,6 +67,43 @@ const char *brick_exit_reason_str(brick_exit_reason_t reason) {
     }
 }
 
+void brick_vm_set_callbacks(brick_vm_t *vm, const brick_callbacks_t *callbacks) {
+    if (!vm) {
+        return;
+    }
+    if (callbacks) {
+        vm->cfg.callbacks = *callbacks;
+    } else {
+        memset(&vm->cfg.callbacks, 0, sizeof(vm->cfg.callbacks));
+    }
+}
+
+void brick_vm_get_live_stats(const brick_vm_t *vm, brick_stats_t *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!vm || !vm->shared) {
+        return;
+    }
+    out->tso_active         = vm->tso_active;
+    out->hwmmu_active       = (vm->shared->hwmmu_active != 0ULL);
+    out->net_link_up        = brick_net_link_up(vm->net);
+    out->fb_width           = vm->shared->fb_width;
+    out->fb_height          = vm->shared->fb_height;
+    out->total_insns        = vm->shared->guest_total_insns;
+    out->last_rip           = vm->shared->guest_rip;
+    out->hwmmu_fills_4k     = vm->shared->hwmmu_fills_4k;
+    out->hwmmu_fills_2m     = vm->shared->hwmmu_fills_2m;
+    out->hwmmu_bails        = vm->shared->hwmmu_bails;
+    out->hwmmu_cr3_switches = vm->shared->hwmmu_cr3_switches;
+    out->fb_present_count   = vm->shared->fb_present_count;
+    out->hvc_count          = atomic_load_explicit(&vm->hvc_count, memory_order_relaxed);
+    if (vm->run_start_sec > 0.0) {
+        out->elapsed_sec = now_monotonic_sec() - vm->run_start_sec;
+    }
+}
+
 static bool load_guest_binary(brick_vm_t *vm, const char *path, char *err, size_t err_cap) {
     if (!path || path[0] == '\0') {
         set_err(err, err_cap, "guest_bin_path is required");
@@ -81,7 +120,6 @@ static bool load_guest_binary(brick_vm_t *vm, const char *path, char *err, size_
         close(fd);
         return false;
     }
-    /* Reserve top 1 MiB of the 32 MiB guest region for per-vCPU stacks */
     uint64_t max_img = BRICK_IPA_GUEST_SIZE - (BRICK_MAX_VCPUS * BRICK_VCPU_STACK_SIZE);
     if (st.st_size <= 0 || (uint64_t)st.st_size > max_img) {
         set_err(err, err_cap, "invalid guest payload size %lld (max %llu)",
@@ -134,6 +172,8 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     vm->cfg         = *cfg;
     vm->disks[0].fd = -1;
     vm->disks[1].fd = -1;
+    brick_input_init(&vm->input);
+
     if (cfg->fb_ppm_path && cfg->fb_ppm_path[0] != '\0') {
         snprintf(vm->fb_ppm_path, sizeof(vm->fb_ppm_path), "%s", cfg->fb_ppm_path);
     }
@@ -142,7 +182,6 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     if (ram_mb < 64ULL) {
         ram_mb = 64ULL;
     }
-    /* Round RAM size up to 2 MiB boundary for ARM64 L2 block superpages */
     vm->ram_size = ((ram_mb << 20) + (BRICK_ALIGN_2M - 1ULL)) & ~(BRICK_ALIGN_2M - 1ULL);
 
     /* Open backing disk images */
@@ -150,6 +189,14 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
         !brick_disk_open(&vm->disks[1], cfg->hdd_path, true, err_buf, err_cap)) {
         brick_vm_destroy(vm);
         return NULL;
+    }
+
+    /* Optional host Audio & Networking backends */
+    if (cfg->enable_audio && !cfg->callbacks.on_audio_pcm) {
+        vm->audio = brick_audio_create();
+    }
+    if (cfg->net_mode != BRICK_NET_NONE) {
+        vm->net = brick_net_create(cfg->net_mode, cfg->verbose_log);
     }
 
     /* Configure Hypervisor.framework VM */
@@ -237,7 +284,7 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     sh->magic             = BRICK_ABI_MAGIC;
     sh->version           = BRICK_ABI_VERSION;
     sh->ttbr0_root_pa     = ttbr0_root_pa;
-    sh->mair_el1          = 0x00000000000000FFULL; /* Attr0 = Normal WBWA (0xFF), Attr1 = Device-nGnRnE (0x00) */
+    sh->mair_el1          = 0x00000000000000FFULL;
     sh->ram_ipa           = BRICK_IPA_RAM_BASE;
     sh->ram_size          = vm->ram_size;
     sh->vram_ipa          = BRICK_IPA_VRAM_BASE;
@@ -253,13 +300,10 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     sh->boot_mode         = (uint32_t)cfg->boot_mode;
     sh->enable_jit        = cfg->enable_jit ? 1u : 0u;
     sh->enable_hwmmu      = cfg->enable_hwmmu ? 1u : 0u;
+    sh->disable_audio     = cfg->enable_audio ? 0u : 1u;
+    sh->disable_nic       = (cfg->net_mode == BRICK_NET_NONE) ? 1u : 0u;
+    sh->disable_pxe       = (cfg->net_mode == BRICK_NET_NONE) ? 1u : 0u;
 
-    /* Create BSP vCPU (must be run on the thread that created it -> defer if needed,
-     * for now brick_vm_run runs on the calling thread; create vCPU right here or in run).
-     * Note: Hypervisor.framework binds each vCPU to its creating thread, so we create
-     * the vCPU inside brick_vm_run() so Swift/CLI callers may create config on one thread
-     * and run the VM loop on a dedicated worker thread!
-     */
     vm->boot_mach_time = mach_absolute_time();
     return vm;
 }
@@ -273,14 +317,14 @@ static bool handle_hvc(brick_vm_t *vm, hv_vcpu_t vcpu, brick_exit_reason_t *exit
     hv_vcpu_get_reg(vcpu, HV_REG_X4, &a4);
     hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5);
 
-    vm->hvc_count++;
+    atomic_fetch_add_explicit(&vm->hvc_count, 1ULL, memory_order_relaxed);
     uint64_t ret0 = 0ULL;
     uint64_t ret1 = 0ULL;
 
     switch (op) {
         case BRICK_HVC_EXIT:
             *exit_out = (brick_exit_reason_t)a1;
-            return false; /* Stop vCPU loop cleanly */
+            return false;
 
         case BRICK_HVC_PANIC: {
             fprintf(stderr,
@@ -313,10 +357,14 @@ static bool handle_hvc(brick_vm_t *vm, hv_vcpu_t vcpu, brick_exit_reason_t *exit
             break;
         }
 
-        case BRICK_HVC_SERIAL_IN:
-            ret0 = 0ULL;
-            ret1 = 0ULL;
+        case BRICK_HVC_SERIAL_IN: {
+            uint8_t b = 0u;
+            if (brick_input_pop_serial(&vm->input, &b)) {
+                ret0 = 1ULL;
+                ret1 = (uint64_t)b;
+            }
             break;
+        }
 
         case BRICK_HVC_WALL_CLOCK: {
             time_t now = time(NULL);
@@ -377,10 +425,69 @@ static bool handle_hvc(brick_vm_t *vm, hv_vcpu_t vcpu, brick_exit_reason_t *exit
             break;
         }
 
-        case BRICK_HVC_POLL_INPUT:
-            /* Phase 2 wires keyboard/mouse ring; Phase 1 headless returns 0 */
-            ret0 = 0ULL;
+        case BRICK_HVC_POLL_INPUT: {
+            uint32_t max_ev = (a2 > 64ULL) ? 64u : (uint32_t)a2;
+            if (max_ev > 0u) {
+                brick_input_event_t *dst = (brick_input_event_t *)brick_ipa_to_hva(
+                    vm, a1, (uint64_t)max_ev * sizeof(brick_input_event_t));
+                if (dst) {
+                    ret0 = (uint64_t)brick_input_pop(&vm->input, dst, max_ev);
+                }
+            }
             break;
+        }
+
+        case BRICK_HVC_AUDIO_PCM: {
+            uint32_t frames   = (uint32_t)a2;
+            uint32_t rate_hz  = (uint32_t)a3;
+            uint32_t channels = (uint32_t)a4;
+            if (frames > 0u && frames <= 8192u && channels >= 1u && channels <= 8u) {
+                uint64_t bytes = (uint64_t)frames * (uint64_t)channels * sizeof(int16_t);
+                const int16_t *pcm = (const int16_t *)brick_ipa_to_hva(vm, a1, bytes);
+                if (pcm) {
+                    if (vm->cfg.callbacks.on_audio_pcm) {
+                        vm->cfg.callbacks.on_audio_pcm(vm->cfg.callbacks.user_data,
+                                                       pcm, frames, rate_hz, channels);
+                    } else if (vm->audio) {
+                        brick_audio_write_pcm(vm->audio, pcm, frames, rate_hz, channels);
+                    }
+                }
+            }
+            break;
+        }
+
+        case BRICK_HVC_NET_TX: {
+            if (vm->net && a2 > 0ULL && a2 <= 2048ULL) {
+                const uint8_t *frame = (const uint8_t *)brick_ipa_to_hva(vm, a1, a2);
+                if (frame && brick_net_tx(vm->net, frame, (uint32_t)a2)) {
+                    ret0 = 1ULL;
+                }
+            }
+            break;
+        }
+
+        case BRICK_HVC_NET_RX: {
+            if (vm->net && a2 > 0ULL && a2 <= 2048ULL) {
+                uint8_t *dst = (uint8_t *)brick_ipa_to_hva(vm, a1, a2);
+                if (dst) {
+                    ret0 = (uint64_t)brick_net_rx(vm->net, dst, (uint32_t)a2);
+                }
+            }
+            break;
+        }
+
+        case BRICK_HVC_NET_INFO: {
+            uint8_t mac[6];
+            brick_net_get_mac(vm->net, mac);
+            ret0 = brick_net_link_up(vm->net) ? 1ULL : 0ULL;
+            ret1 = (uint64_t)mac[0] |
+                   ((uint64_t)mac[1] << 8) |
+                   ((uint64_t)mac[2] << 16) |
+                   ((uint64_t)mac[3] << 24) |
+                   ((uint64_t)mac[4] << 32) |
+                   ((uint64_t)mac[5] << 40);
+            break;
+        }
 
         case BRICK_HVC_YIELD:
             if (a1 > 0ULL && a1 <= 50000ULL) {
@@ -428,7 +535,7 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
         return BRICK_VM_EXIT_HOST_ERROR;
     }
 
-    double t_start = now_monotonic_sec();
+    vm->run_start_sec = now_monotonic_sec();
     brick_exit_reason_t exit_reason = BRICK_VM_EXIT_NONE;
 
     hv_vcpu_t vcpu = 0;
@@ -461,14 +568,12 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
     }
     vm->shared->tso_hw_active = vm->tso_active ? 1u : 0u;
 
-    /* Anchor CNTVCT_EL0 at 0 on boot so guest monotonic time starts clean and matches RDTSC */
     hv_vcpu_set_vtimer_offset(vcpu, vm->boot_mach_time);
     hv_vcpu_set_vtimer_mask(vcpu, true);
 
-    /* Initial EL1h register state: PC = _start, X0 = vcpu_id (0), DAIF masked */
     hv_vcpu_set_reg(vcpu, HV_REG_PC, BRICK_IPA_GUEST_BASE);
     hv_vcpu_set_reg(vcpu, HV_REG_X0, 0ULL);
-    hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3C5ULL); /* EL1h (0x5) | D|A|I|F masked (0x3C0) */
+    hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3C5ULL);
 
     atomic_store_explicit(&vm->stop_requested, false, memory_order_release);
     atomic_store_explicit(&vm->running, true, memory_order_release);
@@ -485,12 +590,10 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
             case HV_EXIT_REASON_EXCEPTION: {
                 uint32_t ec = (uint32_t)((vcpu_exit->exception.syndrome >> 26) & 0x3Fu);
                 if (ec == 0x16u) {
-                    /* HVC #0 from EL1: ARMv8 already advances ELR_EL2/PC past HVC */
                     if (!handle_hvc(vm, vcpu, &exit_reason)) {
                         goto done;
                     }
                 } else if (ec == 0x01u) {
-                    /* Trapped WFI/WFE: sleep briefly and advance PC */
                     uint64_t pc = 0;
                     hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc);
                     hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4ULL);
@@ -529,19 +632,8 @@ done:
     }
 
     if (stats_out) {
-        memset(stats_out, 0, sizeof(*stats_out));
-        stats_out->exit_reason        = exit_reason;
-        stats_out->tso_active         = vm->tso_active;
-        stats_out->hwmmu_active       = (vm->shared->hwmmu_active != 0ULL);
-        stats_out->total_insns        = vm->shared->guest_total_insns;
-        stats_out->last_rip           = vm->shared->guest_rip;
-        stats_out->hwmmu_fills_4k     = vm->shared->hwmmu_fills_4k;
-        stats_out->hwmmu_fills_2m     = vm->shared->hwmmu_fills_2m;
-        stats_out->hwmmu_bails        = vm->shared->hwmmu_bails;
-        stats_out->hwmmu_cr3_switches = vm->shared->hwmmu_cr3_switches;
-        stats_out->fb_present_count   = vm->shared->fb_present_count;
-        stats_out->hvc_count          = vm->hvc_count;
-        stats_out->elapsed_sec        = now_monotonic_sec() - t_start;
+        brick_vm_get_live_stats(vm, stats_out);
+        stats_out->exit_reason = exit_reason;
     }
 
     hv_vcpu_destroy(vcpu);
@@ -564,6 +656,11 @@ void brick_vm_destroy(brick_vm_t *vm) {
     if (!vm) {
         return;
     }
+    brick_audio_destroy(vm->audio);
+    vm->audio = NULL;
+    brick_net_destroy(vm->net);
+    vm->net = NULL;
+
     brick_mem_free_all(vm);
     if (vm->vm_created) {
         hv_vm_destroy();
@@ -571,6 +668,7 @@ void brick_vm_destroy(brick_vm_t *vm) {
     }
     brick_disk_close(&vm->disks[0]);
     brick_disk_close(&vm->disks[1]);
+    brick_input_destroy(&vm->input);
     free(vm->last_fb);
     free(vm);
 }

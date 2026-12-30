@@ -1,8 +1,9 @@
 /*
- * Brick - Command-Line Runner for x86/x86_64 Guests on Apple Silicon.
+ * Brick - Command-Line & Native Metal Window Runner for x86/x86_64 Guests.
  */
 
 #include <brick/brick.h>
+#include <brick/ui.h>
 
 #include <libgen.h>
 #include <mach-o/dyld.h>
@@ -23,22 +24,29 @@ static void on_sigint(int sig) {
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --iso <boot.iso> [options]\n"
+            "       %s --create-hdd <disk.img> <size_GiB>\n"
             "\n"
             "Options:\n"
-            "  --iso <path>          Boot CD-ROM ISO image (El Torito BIOS or UEFI x64/IA32)\n"
-            "  --hdd <path>          Optional raw SATA/IDE hard disk image (read/write)\n"
-            "  --guest-bin <path>    Path to brick-guest.bin EL1 payload (default: next to binary)\n"
-            "  --ram <MiB>           Guest RAM in MiB (default: 4096)\n"
-            "  --boot <mode>         auto | bios | uefi | uefi32 (default: auto)\n"
-            "  --fb-ppm <path>       Write last framebuffer snapshot as PPM on exit\n"
-            "  --max-steps <N>       Stop after N guest x86 instructions (0 = unlimited)\n"
-            "  --no-tso              Disable Apple Silicon hardware TSO (ACTLR_EL1.EnTSO)\n"
-            "  --no-jit              Disable AArch64 dynamic binary translator\n"
-            "  --no-hwmmu            Disable EL1 4 KiB hardware shadow MMU (use SoftTLB)\n"
-            "  --ipa-4k              Request macOS 26+ HV_IPA_GRANULE_4KB\n"
-            "  -v, --verbose         Print AuroraCsm diagnostic logs to stderr\n"
-            "  -h, --help            Show this help\n",
-            prog);
+            "  --iso <path>               Boot CD-ROM ISO image (El Torito BIOS or UEFI x64/IA32)\n"
+            "  --hdd <path>               Optional raw SATA/IDE hard disk image (read/write)\n"
+            "  --create-hdd <path> <GiB>  Create a new sparse raw HDD image and exit\n"
+            "  --guest-bin <path>         Path to brick-guest.bin EL1 payload (default: next to binary)\n"
+            "  --ram <MiB>                Guest RAM in MiB (default: 4096)\n"
+            "  --boot <mode>              auto | bios | uefi | uefi32 (default: auto)\n"
+            "  --gui                      Open native Metal display window (default unless --headless/--fb-ppm)\n"
+            "  --headless                 Run without opening a display window\n"
+            "  --nearest                  Use crisp nearest-neighbor pixel scaling in Metal window\n"
+            "  --fb-ppm <path>            Write last framebuffer snapshot as PPM on exit\n"
+            "  --max-steps <N>            Stop after N guest x86 instructions (0 = unlimited)\n"
+            "  --net                      Enable macOS vmnet shared networking (e1000 NIC)\n"
+            "  --no-audio                 Disable CoreAudio output (ICH6 HDA / SB16)\n"
+            "  --no-tso                   Disable Apple Silicon hardware TSO (ACTLR_EL1.EnTSO)\n"
+            "  --no-jit                   Disable AArch64 dynamic binary translator\n"
+            "  --no-hwmmu                 Disable EL1 4 KiB hardware shadow MMU (use SoftTLB)\n"
+            "  --ipa-4k                   Request macOS 26+ HV_IPA_GRANULE_4KB\n"
+            "  -v, --verbose              Print AuroraCsm diagnostic logs to stderr\n"
+            "  -h, --help                 Show this help\n",
+            prog, prog);
 }
 
 static bool resolve_default_guest_bin(char *out, size_t cap) {
@@ -56,12 +64,28 @@ int main(int argc, char **argv) {
     brick_config_t cfg;
     brick_config_init(&cfg);
 
+    brick_ui_config_t ui_cfg;
+    brick_ui_config_init(&ui_cfg);
+
+    bool force_gui      = false;
+    bool force_headless = false;
     char default_guest_bin[1024] = {0};
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(a, "--create-hdd") == 0 && i + 2 < argc) {
+            const char *path = argv[++i];
+            uint64_t gib = strtoull(argv[++i], NULL, 0);
+            char err[256] = {0};
+            if (!brick_disk_create_raw(path, gib * 1024ULL, err, sizeof(err))) {
+                fprintf(stderr, "[brick] --create-hdd failed: %s\n", err);
+                return 1;
+            }
+            fprintf(stderr, "[brick] Created sparse raw disk '%s' (%llu GiB)\n",
+                    path, (unsigned long long)gib);
             return 0;
         } else if (strcmp(a, "--iso") == 0 && i + 1 < argc) {
             cfg.cdrom_path = argv[++i];
@@ -85,6 +109,16 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Unknown boot mode: %s\n", m);
                 return 2;
             }
+        } else if (strcmp(a, "--gui") == 0) {
+            force_gui = true;
+        } else if (strcmp(a, "--headless") == 0) {
+            force_headless = true;
+        } else if (strcmp(a, "--nearest") == 0) {
+            ui_cfg.nearest_filter = true;
+        } else if (strcmp(a, "--net") == 0) {
+            cfg.net_mode = BRICK_NET_VMNET_SHARED;
+        } else if (strcmp(a, "--no-audio") == 0) {
+            cfg.enable_audio = false;
         } else if (strcmp(a, "--no-tso") == 0) {
             cfg.enable_tso = false;
         } else if (strcmp(a, "--no-jit") == 0) {
@@ -115,6 +149,9 @@ int main(int argc, char **argv) {
         cfg.guest_bin_path = default_guest_bin;
     }
 
+    /* Default to GUI unless --headless or --fb-ppm (without explicit --gui) was specified */
+    bool use_gui = force_gui || (!force_headless && cfg.fb_ppm_path == NULL);
+
     char err[512] = {0};
     brick_vm_t *vm = brick_vm_create(&cfg, err, sizeof(err));
     if (!vm) {
@@ -127,18 +164,21 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigint);
 
     brick_stats_t st;
-    brick_exit_reason_t reason = brick_vm_run(vm, &st);
+    brick_exit_reason_t reason = use_gui
+                                   ? brick_ui_run(vm, &ui_cfg, &st)
+                                   : brick_vm_run(vm, &st);
 
     g_active_vm = NULL;
     brick_vm_destroy(vm);
 
     double mips = (st.elapsed_sec > 0.0) ? ((double)st.total_insns / st.elapsed_sec / 1e6) : 0.0;
     fprintf(stderr,
-            "\n[brick] EXIT=%s TSO=%u HWMMU=%u insns=%llu (%.2f MIPS in %.3fs) RIP=0x%llx\n"
+            "\n[brick] EXIT=%s TSO=%u HWMMU=%u NET=%u insns=%llu (%.2f MIPS in %.3fs) RIP=0x%llx\n"
             "[brick] HWMMU fills4K=%llu fills2M=%llu bails=%llu cr3=%llu/%llu fb=%llu hvc=%llu\n",
             brick_exit_reason_str(reason),
             st.tso_active ? 1u : 0u,
             st.hwmmu_active ? 1u : 0u,
+            st.net_link_up ? 1u : 0u,
             (unsigned long long)st.total_insns,
             mips, st.elapsed_sec,
             (unsigned long long)st.last_rip,
