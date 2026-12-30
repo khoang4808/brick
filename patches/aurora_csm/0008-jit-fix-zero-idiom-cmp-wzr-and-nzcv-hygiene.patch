@@ -1,0 +1,72 @@
+From d203438435bb16131a75ee8e70a35ce287215ddd Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Wed, 30 Dec 2026 19:14:59 +0700
+Subject: [PATCH] AuroraCsm: Fix zeroing-idiom CMP WSP bug (dwmcore.dll
+ 0x8000FFFF crash) and NZCV hygiene
+
+EmitAluDirectRegReg emitted EmitCmpImm12(E, FALSE, A64_XZR, 0) for XOR/SUB
+reg, reg when E->NeedNzcv was true. On ARM64, SUBS (immediate) interprets
+Rn=31 as WSP (stack pointer) instead of WZR, setting ZF=0 whenever SP!=0.
+In Windows 11 dwmcore.dll (+0x14c761: sub rax, rax; jne 0x14c77a), this
+caused jne to branch into ModuleFailFastForHRESULT(0x8000FFFF) on every
+tagged-pointer release during cursor/composition updates, crashing dwm.exe
+repeatedly.
+
+Fix by emitting EmitCmpReg(E, FALSE, A64_XZR, A64_XZR) (SUBS WZR, WZR, WZR)
+which unconditionally sets N=0, Z=1, C=1, V=0. Also switch ROUND* MXCSR RC
+check to UBFX+CBNZ (avoiding NZCV clobber) and discard stale VirtCc when
+POPCNT/PTEST flags are dead.
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmJitA64.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 4de7639..ea1512f 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -2144,7 +2144,9 @@ static void EmitAluDirectRegReg(JIT_EMIT *E, CSM_U32 AluOp, CSM_U32 Size,
+     }
+     if (NeedFlags) {
+       if (E->NeedNzcv) {
+-        EmitCmpImm12(E, CSM_FALSE, A64_XZR, 0u);
++        // NOTE: ARM64 SUBS (immediate) treats Rn=31 as WSP, NOT WZR!
++        // Use shifted-register CMP WZR, WZR (SUBS WZR, WZR, WZR) so N=0,Z=1,C=1,V=0 always.
++        EmitCmpReg(E, CSM_FALSE, A64_XZR, A64_XZR);
+         E->NzcvKind = NZCV_SUB;
+       } else {
+         E->NzcvKind = NZCV_NONE;
+@@ -4352,6 +4354,8 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+               EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
+               EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 0u, 1u); // CF = ((~A & B) == 0)
+               EmitMarkFlagsClean(E);
++            } else {
++              JitDiscardVirtCc(E);
+             }
+             *InsnLenOut = Pos;
+             return JIT_INSN_CONT;
+@@ -4433,9 +4437,8 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+           CSM_U32  Rc       = (Imm & 4u) ? 0u : (CSM_U32)(Imm & 3u);
+           if ((Imm & 4u) != 0u) {
+             EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
+-            EmitWord(E, 0x7213045Fu); // TST W2, #0x6000
+-            E->NzcvKind = NZCV_NONE;
+-            EmitBailIfCond(E, A64_CC_NE);
++            EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++            EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
+           }
+           CSM_U32 SrcV = 1u;
+           if (M.Mod == 3u) {
+@@ -4858,6 +4861,8 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+         EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
+         EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 6u, 1u); // ZF = (src == 0)
+         EmitMarkFlagsClean(E);
++      } else {
++        JitDiscardVirtCc(E);
+       }
+       EmitStoreGpr(E, A64_X3, M.Reg, Size, HasRex);
+       *InsnLenOut = Pos;
+-- 
+2.54.0 (Apple Git-157)
+
