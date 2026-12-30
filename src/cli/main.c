@@ -171,24 +171,34 @@ int main(int argc, char **argv) {
     /* Default to GUI unless --headless or --fb-ppm (without explicit --gui) was specified */
     bool use_gui = force_gui || (!force_headless && cfg.fb_ppm_path == NULL);
 
-    char err[512] = {0};
-    brick_vm_t *vm = brick_vm_create(&cfg, err, sizeof(err));
-    if (!vm) {
-        fprintf(stderr, "[brick] create failed: %s\n", err);
-        return 1;
-    }
-
-    g_active_vm = vm;
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
     brick_stats_t st;
-    brick_exit_reason_t reason = use_gui
-                                   ? brick_ui_run(vm, &ui_cfg, &st)
-                                   : brick_vm_run(vm, &st);
+    memset(&st, 0, sizeof(st));
+    brick_exit_reason_t reason = BRICK_VM_EXIT_NONE;
 
-    g_active_vm = NULL;
-    brick_vm_destroy(vm);
+    for (;;) {
+        char err[512] = {0};
+        brick_vm_t *vm = brick_vm_create(&cfg, err, sizeof(err));
+        if (!vm) {
+            fprintf(stderr, "[brick] create failed: %s\n", err);
+            return 1;
+        }
+
+        g_active_vm = vm;
+        reason = use_gui
+                   ? brick_ui_run(vm, &ui_cfg, &st)
+                   : brick_vm_run(vm, &st);
+        g_active_vm = NULL;
+        brick_vm_destroy(vm);
+
+        if (reason == BRICK_VM_EXIT_REBOOT && cfg.max_steps == 0ULL) {
+            fprintf(stderr, "[brick] Guest requested reboot — restarting VM...\n");
+            continue;
+        }
+        break;
+    }
 
     double mips = (st.elapsed_sec > 0.0) ? ((double)st.total_insns / st.elapsed_sec / 1e6) : 0.0;
     fprintf(stderr,

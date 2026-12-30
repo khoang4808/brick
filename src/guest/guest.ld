@@ -35,7 +35,7 @@ SECTIONS {
     . = ALIGN(4096);
     __bss_end = .;
 
-    ASSERT(__bss_end <= 0x103F00000, "brick-guest image exceeds 63 MiB stack boundary")
+    ASSERT(__bss_end <= 0x107F00000, "brick-guest image exceeds 127 MiB stack boundary")
 
     /DISCARD/ : {
         *(.comment)

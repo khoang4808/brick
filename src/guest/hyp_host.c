@@ -212,6 +212,11 @@ static void hyp_bsp_service(void *ctx) {
     if (g && g->sh) {
         g->sh->guest_total_insns = CsmTotalInsnCount(&g_machine);
         g->sh->guest_rip         = g_machine.Cpu.Rip;
+        CsmHwMmuGetStats(&g_machine.Cpu,
+                         &g->sh->hwmmu_fills_4k,
+                         &g->sh->hwmmu_fills_2m,
+                         &g->sh->hwmmu_bails,
+                         &g->sh->hwmmu_cr3_switches);
     }
     /* When guest BSP is idle in HLT (and not a bounded MaxSteps run), sleep briefly to save host CPU */
     if (g_machine.Cpu.Halted && g_machine.MaxSteps == 0ULL) {

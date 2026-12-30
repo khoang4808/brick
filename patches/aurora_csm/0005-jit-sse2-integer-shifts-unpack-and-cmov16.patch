@@ -1,0 +1,362 @@
+From 72b09c2b6de520df7dcc9b228afe49a7556762bf Mon Sep 17 00:00:00 2001
+From: Brick Project <hoang115@purdue.edu>
+Date: Wed, 30 Dec 2026 18:06:42 +0700
+Subject: [PATCH] AuroraCsm: JIT packed SSE2
+ integer/shifts/unpack/shuffle/MOVNTPS and 16-bit CMOVcc
+
+Eliminate the top unjitted opcodes observed in live Windows 11 24H2 OOBE
+profiling (up to 68M interpreter bails per 5 seconds, dropping throughput
+to 40 MIPS during SHA-256 / WARP / DWM loops):
+
+- MOVNTPS / MOVNTPD (0F 2B / 66 0F 2B)
+- MOVHLPS / MOVLPS / MOVLPD / MOVLHPS / MOVHPS / MOVHPD (0F 12/13/16/17)
+- Packed SSE2 integer ops via single AArch64 NEON instructions:
+  PADDB/W/D/Q, PSUBB/W/D/Q, PCMPEQB/W/D, PCMPGTB/W/D, PMULLW,
+  PUNPCKLBW/WD/DQ/QDQ, PUNPCKHBW/WD/DQ/QDQ
+- Packed SSE2 immediate shifts (66 0F 71/72/73):
+  PSRLW/D/Q, PSRAW/D, PSLLW/D/Q, PSRLDQ, PSLLDQ
+- PSHUFD (66 0F 70, with DUP broadcast fast path) and SHUFPS (0F C6)
+- 16-bit CMOVcc (66 0F 40..4F)
+- Update JitPrescanFlagLiveness for all newly JITted opcodes.
+---
+ AuroraCsmJitA64.c | 270 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 253 insertions(+), 17 deletions(-)
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 540f9f9..26277f6 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -2883,19 +2883,21 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+       CSM_U32 XmmBase = (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Xmm);
+ 
+       // MOVUPS/MOVUPD (0F 10/11), MOVSS (F3 0F 10/11), MOVSD (F2 0F 10/11),
+-      // MOVAPS/MOVAPD (0F 28/29), MOVDQA (66 0F 6F/7F), MOVDQU (F3 0F 6F/7F), MOVNTDQ (66 0F E7)
++      // MOVAPS/MOVAPD (0F 28/29), MOVNTPS/MOVNTPD (0F 2B), MOVDQA (66 0F 6F/7F),
++      // MOVDQU (F3 0F 6F/7F), MOVNTDQ (66 0F E7)
+       CSM_BOOL IsMov128 =
+           ((Op2 == 0x10u || Op2 == 0x11u) && RepPrefix == 0u) ||
+-          ((Op2 == 0x28u || Op2 == 0x29u) && RepPrefix == 0u) ||
++          ((Op2 == 0x28u || Op2 == 0x29u || Op2 == 0x2Bu) && RepPrefix == 0u) ||
+           ((Op2 == 0x6Fu || Op2 == 0x7Fu) && (Has66 || RepPrefix == 0xF3u) && RepPrefix != 0xF2u) ||
+           (Op2 == 0xE7u && Has66 && RepPrefix == 0u);
+       if (IsMov128) {
+         X86_MODRM M;
+-        if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || (Op2 == 0xE7u && M.Mod == 3u)) {
++        if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) ||
++            ((Op2 == 0xE7u || Op2 == 0x2Bu) && M.Mod == 3u)) {
+           return JIT_INSN_UNSUP;
+         }
+-        CSM_BOOL IsStore   = (Op2 == 0x11u || Op2 == 0x29u || Op2 == 0x7Fu || Op2 == 0xE7u);
+-        CSM_BOOL NeedAlign = (Op2 == 0x28u || Op2 == 0x29u || Op2 == 0xE7u ||
++        CSM_BOOL IsStore   = (Op2 == 0x11u || Op2 == 0x29u || Op2 == 0x2Bu || Op2 == 0x7Fu || Op2 == 0xE7u);
++        CSM_BOOL NeedAlign = (Op2 == 0x28u || Op2 == 0x29u || Op2 == 0x2Bu || Op2 == 0xE7u ||
+                               ((Op2 == 0x6Fu || Op2 == 0x7Fu) && Has66 && RepPrefix == 0u));
+         CSM_U64  NextRip   = MaskRip(E->Is64, CurRip + Pos);
+ 
+@@ -3425,6 +3427,232 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+         *InsnLenOut = Pos;
+         return JIT_INSN_CONT;
+       }
++
++      // 0F 12/13 (MOVHLPS/MOVLPS/MOVLPD) & 0F 16/17 (MOVLHPS/MOVHPS/MOVHPD)
++      if ((Op2 == 0x12u || Op2 == 0x13u || Op2 == 0x16u || Op2 == 0x17u) && RepPrefix == 0u) {
++        X86_MODRM M;
++        if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
++          return JIT_INSN_UNSUP;
++        }
++        if (M.Mod == 3u && (Has66 || Op2 == 0x13u || Op2 == 0x17u)) {
++          return JIT_INSN_UNSUP;
++        }
++        CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++        if (Op2 == 0x12u || Op2 == 0x16u) {
++          CSM_U32 DstV = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 0u;
++          if (M.Mod == 3u) {
++            CSM_U32 SrcV = ((CSM_U32)M.Rm < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Rm) : 1u;
++            if (SrcV == 1u) EmitLoadXmmQ(E, 1u, M.Rm);
++            if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Reg);
++            // MOVHLPS: INS Vd.D[0], Vs.D[1] | MOVLHPS: INS Vd.D[1], Vs.D[0]
++            CSM_U32 InsBase = (Op2 == 0x12u) ? 0x6E084400u : 0x6E180400u;
++            EmitWord(E, InsBase | ((SrcV & 31u) << 5) | (DstV & 31u));
++          } else {
++            EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 8u, CSM_FALSE);
++            EmitLdrD(E, 1u, A64_X5, 0u);
++            if (!E->TsoActive) EmitDmbIshLd(E);
++            if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Reg);
++            // MOVLPS/LPD: INS Vd.D[0], V1.D[0] | MOVHPS/HPD: INS Vd.D[1], V1.D[0]
++            CSM_U32 InsBase = (Op2 == 0x12u) ? 0x6E080400u : 0x6E180400u;
++            EmitWord(E, InsBase | (1u << 5) | (DstV & 31u));
++          }
++          if (DstV == 0u) EmitStoreXmmQ(E, 0u, M.Reg);
++        } else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 8u, CSM_TRUE);
++          if (Op2 == 0x13u) {
++            CSM_U32 SrcV = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 0u;
++            if (SrcV == 0u) EmitLdrD(E, 0u, A64_X19, XmmBase + (CSM_U32)M.Reg * 16u);
++            if (!E->TsoActive) EmitDmbIshSt(E);
++            EmitStrD(E, SrcV, A64_X5, 0u);
++          } else {
++            CSM_U32 SrcV = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 1u;
++            if (SrcV == 1u) EmitLoadXmmQ(E, 1u, M.Reg);
++            EmitWord(E, 0x6E084400u | ((SrcV & 31u) << 5) | 0u); // INS V0.D[0], Vs.D[1]
++            if (!E->TsoActive) EmitDmbIshSt(E);
++            EmitStrD(E, 0u, A64_X5, 0u);
++          }
++        }
++        *InsnLenOut = Pos;
++        return JIT_INSN_CONT;
++      }
++
++      // Packed SSE2 integer arithmetic, compares, multiply, and unpacks (66 0F xx -> 1 NEON op!)
++      if (Has66 && RepPrefix == 0u) {
++        CSM_U32 NeonOp = 0u;
++        switch (Op2) {
++          case 0xFCu: NeonOp = 0x4E208400u; break; // PADDB   -> ADD.16B
++          case 0xFDu: NeonOp = 0x4E608400u; break; // PADDW   -> ADD.8H
++          case 0xFEu: NeonOp = 0x4EA08400u; break; // PADDD   -> ADD.4S
++          case 0xD4u: NeonOp = 0x4EE08400u; break; // PADDQ   -> ADD.2D
++          case 0xF8u: NeonOp = 0x6E208400u; break; // PSUBB   -> SUB.16B
++          case 0xF9u: NeonOp = 0x6E608400u; break; // PSUBW   -> SUB.8H
++          case 0xFAu: NeonOp = 0x6EA08400u; break; // PSUBD   -> SUB.4S
++          case 0xFBu: NeonOp = 0x6EE08400u; break; // PSUBQ   -> SUB.2D
++          case 0x74u: NeonOp = 0x6E208C00u; break; // PCMPEQB -> CMEQ.16B
++          case 0x75u: NeonOp = 0x6E608C00u; break; // PCMPEQW -> CMEQ.8H
++          case 0x76u: NeonOp = 0x6EA08C00u; break; // PCMPEQD -> CMEQ.4S
++          case 0x64u: NeonOp = 0x4E203400u; break; // PCMPGTB -> CMGT.16B
++          case 0x65u: NeonOp = 0x4E603400u; break; // PCMPGTW -> CMGT.8H
++          case 0x66u: NeonOp = 0x4EA03400u; break; // PCMPGTD -> CMGT.4S
++          case 0xD5u: NeonOp = 0x4E609C00u; break; // PMULLW  -> MUL.8H
++          case 0x60u: NeonOp = 0x4E003800u; break; // PUNPCKLBW  -> ZIP1.16B
++          case 0x61u: NeonOp = 0x4E403800u; break; // PUNPCKLWD  -> ZIP1.8H
++          case 0x62u: NeonOp = 0x4E803800u; break; // PUNPCKLDQ  -> ZIP1.4S
++          case 0x6Cu: NeonOp = 0x4EC03800u; break; // PUNPCKLQDQ -> ZIP1.2D
++          case 0x68u: NeonOp = 0x4E007800u; break; // PUNPCKHBW  -> ZIP2.16B
++          case 0x69u: NeonOp = 0x4E407800u; break; // PUNPCKHWD  -> ZIP2.8H
++          case 0x6Au: NeonOp = 0x4E807800u; break; // PUNPCKHDQ  -> ZIP2.4S
++          case 0x6Du: NeonOp = 0x4EC07800u; break; // PUNPCKHQDQ -> ZIP2.2D
++          default: break;
++        }
++        if (NeonOp != 0u) {
++          X86_MODRM M;
++          if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
++            return JIT_INSN_UNSUP;
++          }
++          CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++          CSM_U32 DstV    = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 0u;
++          CSM_U32 SrcV    = 1u;
++          if (M.Mod == 3u) {
++            if ((CSM_U32)M.Rm < JIT_NUM_PINNED_XMMS) SrcV = JIT_XMM_VBASE + (CSM_U32)M.Rm;
++            else EmitLoadXmmQ(E, 1u, M.Rm);
++          } else {
++            EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 16u, CSM_FALSE);
++            EmitBailIfUnaligned(E, A64_X5, 16u);
++            EmitLdrQ(E, 1u, A64_X5, 0u);
++            if (!E->TsoActive) EmitDmbIshLd(E);
++          }
++          if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Reg);
++          EmitVecBitOp(E, NeonOp, DstV, DstV, SrcV);
++          if (DstV == 0u) EmitStoreXmmQ(E, 0u, M.Reg);
++          *InsnLenOut = Pos;
++          return JIT_INSN_CONT;
++        }
++
++        // 66 0F 71/72/73 : PSRLW/PSRAW/PSLLW, PSRLD/PSRAD/PSLLD, PSRLQ/PSRLDQ/PSLLQ/PSLLDQ xmm, imm8
++        if (Op2 == 0x71u || Op2 == 0x72u || Op2 == 0x73u) {
++          X86_MODRM M;
++          if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || M.Mod != 3u || Pos >= MaxLen) {
++            return JIT_INSN_UNSUP;
++          }
++          CSM_U8 Sub = (CSM_U8)(M.Reg & 7u);
++          CSM_U8 Imm = Code[Pos++];
++          CSM_BOOL ValidSub = (Op2 == 0x73u)
++                                ? (Sub == 2u || Sub == 3u || Sub == 6u || Sub == 7u)
++                                : (Sub == 2u || Sub == 4u || Sub == 6u);
++          if (!ValidSub) {
++            return JIT_INSN_UNSUP;
++          }
++          if (Imm != 0u) {
++            CSM_U32 DstV = ((CSM_U32)M.Rm < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Rm) : 0u;
++            if (Op2 == 0x73u && (Sub == 3u || Sub == 7u)) {
++              if (Imm >= 16u) {
++                EmitWord(E, 0x4F00E400u | (DstV & 31u)); // MOVI Vd.16B, #0
++              } else {
++                if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Rm);
++                EmitWord(E, 0x4F00E402u); // MOVI V2.16B, #0
++                if (Sub == 3u) {
++                  // PSRLDQ: EXT Vd.16B, Vd.16B, V2.16B, #Imm
++                  EmitWord(E, 0x6E000000u | (2u << 16) | ((CSM_U32)Imm << 11) |
++                              ((DstV & 31u) << 5) | (DstV & 31u));
++                } else {
++                  // PSLLDQ: EXT Vd.16B, V2.16B, Vd.16B, #(16 - Imm)
++                  EmitWord(E, 0x6E000000u | ((DstV & 31u) << 16) | ((CSM_U32)(16u - Imm) << 11) |
++                              (2u << 5) | (DstV & 31u));
++                }
++              }
++            } else {
++              CSM_U32 Width = (Op2 == 0x71u) ? 16u : ((Op2 == 0x72u) ? 32u : 64u);
++              if (Sub == 4u) {
++                CSM_U32 Sh = ((CSM_U32)Imm >= Width) ? (Width - 1u) : (CSM_U32)Imm;
++                if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Rm);
++                EmitWord(E, 0x4F000400u | ((2u * Width - Sh) << 16) |
++                            ((DstV & 31u) << 5) | (DstV & 31u)); // SSHR
++              } else if ((CSM_U32)Imm >= Width) {
++                EmitWord(E, 0x4F00E400u | (DstV & 31u)); // MOVI Vd.16B, #0
++              } else if (Sub == 2u) {
++                if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Rm);
++                EmitWord(E, 0x6F000400u | ((2u * Width - (CSM_U32)Imm) << 16) |
++                            ((DstV & 31u) << 5) | (DstV & 31u)); // USHR
++              } else {
++                if (DstV == 0u) EmitLoadXmmQ(E, 0u, M.Rm);
++                EmitWord(E, 0x4F005400u | ((Width + (CSM_U32)Imm) << 16) |
++                            ((DstV & 31u) << 5) | (DstV & 31u)); // SHL
++              }
++            }
++            if (DstV == 0u) EmitStoreXmmQ(E, 0u, M.Rm);
++          }
++          *InsnLenOut = Pos;
++          return JIT_INSN_CONT;
++        }
++
++        // 66 0F 70 : PSHUFD xmm, xmm/m128, imm8
++        if (Op2 == 0x70u) {
++          X86_MODRM M;
++          if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || Pos >= MaxLen) {
++            return JIT_INSN_UNSUP;
++          }
++          CSM_U8  Imm     = Code[Pos++];
++          CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++          CSM_U32 SrcV    = 1u;
++          if (M.Mod == 3u) {
++            if ((CSM_U32)M.Rm < JIT_NUM_PINNED_XMMS) SrcV = JIT_XMM_VBASE + (CSM_U32)M.Rm;
++            else EmitLoadXmmQ(E, 1u, M.Rm);
++          } else {
++            EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 16u, CSM_FALSE);
++            EmitBailIfUnaligned(E, A64_X5, 16u);
++            EmitLdrQ(E, 1u, A64_X5, 0u);
++            if (!E->TsoActive) EmitDmbIshLd(E);
++          }
++          if (Imm == 0x00u || Imm == 0x55u || Imm == 0xAAu || Imm == 0xFFu) {
++            CSM_U32 Lane = (CSM_U32)(Imm & 3u);
++            CSM_U32 DstV = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 0u;
++            EmitWord(E, 0x4E040400u | (Lane << 19) | ((SrcV & 31u) << 5) | (DstV & 31u)); // DUP.4S
++            if (DstV == 0u) EmitStoreXmmQ(E, 0u, M.Reg);
++          } else {
++            for (CSM_U32 d = 0u; d < 4u; d++) {
++              CSM_U32 s = (CSM_U32)((Imm >> (d * 2u)) & 3u);
++              EmitWord(E, 0x6E040400u | (d << 19) | (s << 13) | ((SrcV & 31u) << 5) | 0u); // INS V0.S[d], Vs.S[s]
++            }
++            EmitStoreXmmQ(E, 0u, M.Reg);
++          }
++          *InsnLenOut = Pos;
++          return JIT_INSN_CONT;
++        }
++      }
++
++      // 0F C6 : SHUFPS xmm, xmm/m128, imm8
++      if (Op2 == 0xC6u && !Has66 && RepPrefix == 0u) {
++        X86_MODRM M;
++        if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || Pos >= MaxLen) {
++          return JIT_INSN_UNSUP;
++        }
++        CSM_U8  Imm     = Code[Pos++];
++        CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++        CSM_U32 Src1V   = ((CSM_U32)M.Reg < JIT_NUM_PINNED_XMMS) ? (JIT_XMM_VBASE + (CSM_U32)M.Reg) : 2u;
++        CSM_U32 Src2V   = 1u;
++        if (M.Mod == 3u) {
++          if ((CSM_U32)M.Rm < JIT_NUM_PINNED_XMMS) Src2V = JIT_XMM_VBASE + (CSM_U32)M.Rm;
++          else EmitLoadXmmQ(E, 1u, M.Rm);
++        } else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 16u, CSM_FALSE);
++          EmitBailIfUnaligned(E, A64_X5, 16u);
++          EmitLdrQ(E, 1u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        if (Src1V == 2u) EmitLoadXmmQ(E, 2u, M.Reg);
++        for (CSM_U32 d = 0u; d < 2u; d++) {
++          CSM_U32 s = (CSM_U32)((Imm >> (d * 2u)) & 3u);
++          EmitWord(E, 0x6E040400u | (d << 19) | (s << 13) | ((Src1V & 31u) << 5) | 0u);
++        }
++        for (CSM_U32 d = 2u; d < 4u; d++) {
++          CSM_U32 s = (CSM_U32)((Imm >> (d * 2u)) & 3u);
++          EmitWord(E, 0x6E040400u | (d << 19) | (s << 13) | ((Src2V & 31u) << 5) | 0u);
++        }
++        EmitStoreXmmQ(E, 0u, M.Reg);
++        *InsnLenOut = Pos;
++        return JIT_INSN_CONT;
++      }
+     }
+ 
+     // All remaining 0F opcodes reject F2/F3 prefixes
+@@ -4015,21 +4243,18 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+       return JIT_INSN_TERM;
+     }
+ 
+-    // 0F 40..4F : CMOVcc r32/64, r/m32/64
++    // 0F 40..4F : CMOVcc r16/32/64, r/m16/32/64
+     if (Op2 >= 0x40u && Op2 <= 0x4Fu) {
+-      if (Has66 && !(E->Is64 && (Rex & 0x08u))) {
+-        return JIT_INSN_UNSUP;
+-      }
+       X86_MODRM M;
+       if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
+         return JIT_INSN_UNSUP;
+       }
+-      CSM_U32 OpSize  = ResolveOpSize(E->Is64, Rex, CSM_FALSE);
++      CSM_U32 OpSize  = ResolveOpSize(E->Is64, Rex, Has66);
+       CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
+ 
+       if (M.Mod == 3u) {
+         CSM_S32 A64Cc = JitTryMapNzcvToA64Cc(E->NzcvKind, Op2 & 0xFu);
+-        if (A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg) && JitIsPinnedGpr(E, M.Rm)) {
++        if (OpSize >= 4u && A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg) && JitIsPinnedGpr(E, M.Rm)) {
+           // Branchless direct pinned-GPR CSEL on live hardware NZCV!
+           CSM_U32 DstPin = kPinnedGpr[M.Reg & 15u];
+           CSM_U32 SrcPin = kPinnedGpr[M.Rm & 15u];
+@@ -4064,7 +4289,7 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+         EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, OpSize, CSM_FALSE);
+         EmitHostLoad(E, A64_X0, OpSize);
+         CSM_S32 A64Cc = JitTryMapNzcvToA64Cc(E->NzcvKind, Op2 & 0xFu);
+-        if (A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg)) {
++        if (OpSize >= 4u && A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg)) {
+           // Under HW MMU (or X5 CSE hit!), NZCV is still live -> direct CSEL!
+           CSM_U32 DstPin = kPinnedGpr[M.Reg & 15u];
+           if (E->CcState == CC_ST_VIRTUAL && E->VirtCc.Valid &&
+@@ -6936,7 +7161,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+         Ok = CSM_TRUE;
+       } else if (Op2 >= 0xC8u && Op2 <= 0xCFu) {
+         Ok = CSM_TRUE;
+-      } else if (Op2 >= 0x40u && Op2 <= 0x4Fu && !(Has66 && !(Is64 && (Rex & 8u))) &&
++      } else if (Op2 >= 0x40u && Op2 <= 0x4Fu &&
+                  DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod)) {
+         Rd = JitCcReadMask(Op2 & 0xFu) | ((Mod.Mod != 3u) ? X86_FLAGS_OSZAPC : 0u);
+         UsesNzcv = CSM_TRUE;
+@@ -6949,12 +7174,23 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+         Rd = (Mod.Mod != 3u) ? X86_FLAGS_OSZAPC : 0u;
+         Wr = X86_FLAGS_OSZAPC;
+         Ok = CSM_TRUE;
+-      } else if (SseReady && (Op2 == 0x10u || Op2 == 0x11u || Op2 == 0x14u || Op2 == 0x15u ||
+-                  Op2 == 0x28u || Op2 == 0x29u || Op2 == 0x54u || Op2 == 0x55u ||
++      } else if (SseReady && (Op2 == 0x70u || Op2 == 0x71u || Op2 == 0x72u || Op2 == 0x73u || Op2 == 0xC6u) &&
++                 DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Pos < MaxLen) {
++        Pos++;
++        if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++        Ok = CSM_TRUE;
++      } else if (SseReady && (Op2 == 0x10u || Op2 == 0x11u || Op2 == 0x12u || Op2 == 0x13u ||
++                  Op2 == 0x14u || Op2 == 0x15u || Op2 == 0x16u || Op2 == 0x17u ||
++                  Op2 == 0x28u || Op2 == 0x29u || Op2 == 0x2Bu || Op2 == 0x54u || Op2 == 0x55u ||
+                   Op2 == 0x56u || Op2 == 0x57u || Op2 == 0x58u || Op2 == 0x59u ||
+                   Op2 == 0x5Au || Op2 == 0x5Bu || Op2 == 0x5Cu || Op2 == 0x5Eu ||
+-                  Op2 == 0x6Eu || Op2 == 0x6Fu || Op2 == 0x7Eu || Op2 == 0x7Fu ||
+-                  Op2 == 0xD6u || Op2 == 0xDBu || Op2 == 0xDFu || Op2 == 0xEBu || Op2 == 0xEFu) &&
++                  Op2 == 0x60u || Op2 == 0x61u || Op2 == 0x62u || Op2 == 0x64u || Op2 == 0x65u ||
++                  Op2 == 0x66u || Op2 == 0x68u || Op2 == 0x69u || Op2 == 0x6Au || Op2 == 0x6Cu ||
++                  Op2 == 0x6Du || Op2 == 0x6Eu || Op2 == 0x6Fu || Op2 == 0x74u || Op2 == 0x75u ||
++                  Op2 == 0x76u || Op2 == 0x7Eu || Op2 == 0x7Fu || Op2 == 0xD4u || Op2 == 0xD5u ||
++                  Op2 == 0xD6u || Op2 == 0xDBu || Op2 == 0xDFu || Op2 == 0xE7u || Op2 == 0xEBu ||
++                  Op2 == 0xEFu || Op2 == 0xF8u || Op2 == 0xF9u || Op2 == 0xFAu || Op2 == 0xFBu ||
++                  Op2 == 0xFCu || Op2 == 0xFDu || Op2 == 0xFEu) &&
+                  DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod)) {
+         if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
+         Ok = CSM_TRUE;
+-- 
+2.54.0 (Apple Git-157)
+

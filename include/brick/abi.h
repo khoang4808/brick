@@ -23,32 +23,32 @@
  * AuroraCsmHwMmu.c passes VerifyIdentityMap1to1() and uses native ARM64
  * 2 MiB L2 superpages for guest x86/x64 large pages.
  *
- * Total runtime footprint below Guest RAM: 290 MiB [0x1_0000_0000..0x1_1220_0000).
- * Guest x86/x64 RAM starts at 0x1_2000_0000 (4.5 GiB), leaving >59 GiB inside
+ * Total runtime footprint below Guest RAM: 580 MiB [0x1_0000_0000..0x1_2420_0000).
+ * Guest x86/x64 RAM starts at 0x1_2800_0000 (4.625 GiB), leaving >59 GiB inside
  * a 36-bit (64 GiB) IPA space.
  */
-#define BRICK_IPA_GUEST_BASE    0x100000000ULL  /* 64 MiB: EL1 image, gStaticJitCtx[4], stacks, OrigVbar, HwMmuVecPage */
-#define BRICK_IPA_GUEST_SIZE    (64ULL << 20)
+#define BRICK_IPA_GUEST_BASE    0x100000000ULL  /* 128 MiB: EL1 image, gStaticJitCtx[4] (4-way), stacks, HwMmuVecPage */
+#define BRICK_IPA_GUEST_SIZE    (128ULL << 20)
 
-#define BRICK_IPA_SHARED_BASE   0x104000000ULL  /* 2 MiB: brick_shared_t + initial TTBR0 tables */
+#define BRICK_IPA_SHARED_BASE   0x108000000ULL  /* 2 MiB: brick_shared_t + initial TTBR0 tables */
 #define BRICK_IPA_SHARED_SIZE   (2ULL << 20)
 
-#define BRICK_IPA_VRAM_BASE     0x104200000ULL  /* 16 MiB: Guest VGA/VBE/GOP LFB (CSM_GPA_LFB_SIZE) */
+#define BRICK_IPA_VRAM_BASE     0x108200000ULL  /* 16 MiB: Guest VGA/VBE/GOP LFB (CSM_GPA_LFB_SIZE) */
 #define BRICK_IPA_VRAM_SIZE     (16ULL << 20)
 
-#define BRICK_IPA_SCRATCH_BASE  0x105200000ULL  /* 16 MiB: ROMs, CodePageBmp, bounce, ApVcpus, RenderBuf */
+#define BRICK_IPA_SCRATCH_BASE  0x109200000ULL  /* 16 MiB: ROMs, CodePageBmp, bounce, ApVcpus, RenderBuf */
 #define BRICK_IPA_SCRATCH_SIZE  (16ULL << 20)
 
-#define BRICK_IPA_HWMMU_BASE    0x106200000ULL  /* 64 MiB: 4 x 16 MiB per-vCPU HwMmuArena */
-#define BRICK_IPA_HWMMU_STRIDE  (16ULL << 20)
+#define BRICK_IPA_HWMMU_BASE    0x10A200000ULL  /* 128 MiB: 4 x 32 MiB per-vCPU HwMmuArena (1.57M ExTable entries) */
+#define BRICK_IPA_HWMMU_STRIDE  (32ULL << 20)
 #define BRICK_IPA_HWMMU_SIZE    (BRICK_IPA_HWMMU_STRIDE * BRICK_MAX_VCPUS)
 
-#define BRICK_IPA_JIT_BASE      0x10A200000ULL  /* 160 MiB: 64 MiB BSP + 3 x 32 MiB AP JIT caches */
-#define BRICK_IPA_JIT_BSP_SIZE  (64ULL << 20)
-#define BRICK_IPA_JIT_AP_SIZE   (32ULL << 20)
+#define BRICK_IPA_JIT_BASE      0x112200000ULL  /* 288 MiB: 96 MiB BSP + 3 x 64 MiB AP JIT caches */
+#define BRICK_IPA_JIT_BSP_SIZE  (96ULL << 20)
+#define BRICK_IPA_JIT_AP_SIZE   (64ULL << 20)
 #define BRICK_IPA_JIT_SIZE      (BRICK_IPA_JIT_BSP_SIZE + BRICK_IPA_JIT_AP_SIZE * (BRICK_MAX_VCPUS - 1u))
 
-#define BRICK_IPA_RAM_BASE      0x120000000ULL  /* Guest x86/x64 RAM (2 MiB aligned, dynamic size) */
+#define BRICK_IPA_RAM_BASE      0x128000000ULL  /* Guest x86/x64 RAM (2 MiB aligned, dynamic size) */
 
 /* Layout inside BRICK_IPA_SHARED_BASE (2 MiB total) */
 #define BRICK_SHARED_HDR_OFF    0x000000ULL     /* 4 KiB: brick_shared_t */

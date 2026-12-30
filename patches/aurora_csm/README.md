@@ -29,3 +29,19 @@ and patched in lexical order using the patches in this directory, keeping
      handles for every GPT partition (fixing CD-ROM to `Sata(0,FFFF,0)`).
    - Supports booting `\EFI\Microsoft\Boot\bootmgfw.efi` (and `\EFI\BOOT\BOOTX64.EFI`)
      directly from a GPT HDD and prefers UEFI GPT over Legacy BIOS protective MBR in `CSM_BOOT_AUTO`.
+
+4. **`0004-win11-perf-arch-caps-and-hwmmu-pools.patch`**
+   - Advertises `CPUID.07.0:EDX[29]` and `MSR 0x10A` (`IA32_ARCH_CAPABILITIES`: `RDCL_NO`,
+     `SKIP_L1DFL_VMENTRY`, `SSB_NO`, `MDS_NO`, `TAA_NO`) so Windows 11 24H2 disables Meltdown
+     KVA Shadowing (`CR3` + `CR4.PGE` global TLB flush on every syscall/IRQ), cutting global
+     HWMMU flushes by ~28×.
+   - Skips redundant `HwMmuResetAll` on already-empty shadow trees and expands per-vCPU HWMMU
+     pools (32 MiB arena, 1.57M ExTable entries, 16K non-global kernel PTE slots), 4-way JIT
+     block associativity (128K blocks/vCPU), and 96 MiB BSP / 64 MiB AP JIT caches.
+
+5. **`0005-jit-sse2-integer-shifts-unpack-and-cmov16.patch`**
+   - Adds native AArch64 NEON JIT fast paths (plus flag-liveness prescanning) for hot Windows 11
+     SSE2/SHA-256/WARP/DWM opcodes: `MOVNTPS`/`MOVNTPD`, `MOVHLPS`/`MOVLPS`/`MOVLPD`/`MOVLHPS`/
+     `MOVHPS`/`MOVHPD`, `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PCMPEQB/W/D`, `PCMPGTB/W/D`, `PMULLW`,
+     `PUNPCKL*/H*`, `PSRLW/D/Q`, `PSRAW/D`, `PSLLW/D/Q`, `PSRLDQ`/`PSLLDQ`, `PSHUFD`, `SHUFPS`,
+     and 16-bit `CMOVcc`.

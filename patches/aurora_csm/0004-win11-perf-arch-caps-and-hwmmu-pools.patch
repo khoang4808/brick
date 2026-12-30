@@ -1,0 +1,151 @@
+From e3bb3b6ac37cb64d07730e760d70b6590ce64297 Mon Sep 17 00:00:00 2001
+From: Brick Project <hoang115@purdue.edu>
+Date: Wed, 30 Dec 2026 18:05:14 +0700
+Subject: [PATCH] AuroraCsm: expose IA32_ARCH_CAPABILITIES (RDCL_NO) and expand
+ HWMMU/JIT pools
+
+Live profiling of Windows 11 24H2 OOBE showed ~62.5K MOV CR3, ~47.4K
+HwMmuResetAll global flushes, and ~1.6M EL1 Data Aborts per 5 seconds on
+vCPU0 alone, plus ~2x/sec full 64 MiB JIT cache resets:
+
+- Advertise CPUID.07.0:EDX[29] and MSR 0x10A (IA32_ARCH_CAPABILITIES =
+  RDCL_NO | SKIP_L1DFL_VMENTRY | SSB_NO | MDS_NO | TAA_NO) so Windows 11
+  disables Meltdown KVA Shadowing (CR3 + CR4.PGE flush on every syscall/IRQ).
+- Skip redundant HwMmuResetAll when shadow trees are already empty (e.g.
+  back-to-back CR4.PGE 1->0->1 toggles).
+- Expand per-vCPU HWMMU pools (2048 global, 2048 local, 3072 ExTable pages
+  = 1.57M ExTable entries, 16384 non-global kernel PTE slots), JIT block
+  associativity (4-way, 128K blocks/vCPU with round-robin replacement),
+  and JIT code caches (96 MiB BSP / 64 MiB AP, with 64/32 MiB fallback).
+---
+ AuroraCsmCore.c   | 12 ++++++++----
+ AuroraCsmHwMmu.c  | 12 ++++++++----
+ AuroraCsmJitA64.c |  6 +++---
+ AuroraCsmMmu.c    | 11 +++++++++++
+ 4 files changed, 30 insertions(+), 11 deletions(-)
+
+diff --git a/AuroraCsmCore.c b/AuroraCsmCore.c
+index d512146..36c1df4 100644
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -484,9 +484,11 @@ CsmMachineInit(CSM_MACHINE *M, const CSM_HOST_OPS *HostOps,
+     return CSM_FALSE;
+   }
+ 
+-  // Initialize AArch64 hardware-TSO JIT if enabled (64 MiB code cache)
++  // Initialize AArch64 hardware-TSO JIT if enabled (96 MiB BSP code cache, fallback 64 MiB)
+   if (EnableJit) {
+-    CsmJitInit(M, 64u * 1024u * 1024u);
++    if (!CsmJitInit(M, 96u * 1024u * 1024u)) {
++      CsmJitInit(M, 64u * 1024u * 1024u);
++    }
+   }
+ 
+   CSM_U64 NowNs   = M->Host.GetTicksNs ? M->Host.GetTicksNs(M->Host.Ctx) : 0ULL;
+@@ -776,9 +778,11 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+ 
+   CsmSetVcpuId(VcpuId);
+ 
+-  // Initialize this AP's dedicated lock-free AArch64 JIT cache (32 MiB)
++  // Initialize this AP's dedicated lock-free AArch64 JIT cache (64 MiB, fallback 32 MiB)
+   if (M->JitEnabled) {
+-    CsmJitInitForVcpu(M, VcpuId, 32u * 1024u * 1024u);
++    if (!CsmJitInitForVcpu(M, VcpuId, 64u * 1024u * 1024u)) {
++      CsmJitInitForVcpu(M, VcpuId, 32u * 1024u * 1024u);
++    }
+   }
+ 
+   __atomic_store_n(&Ap->HostOnline, 1u, __ATOMIC_RELEASE);
+diff --git a/AuroraCsmHwMmu.c b/AuroraCsmHwMmu.c
+index 9dd3acd..53cc48b 100644
+--- a/AuroraCsmHwMmu.c
++++ b/AuroraCsmHwMmu.c
+@@ -44,10 +44,10 @@
+ //   [1027 .. 2050]    : 1024-page (4 MiB) Local / User PT pool
+ //   [2051 .. 3074]    : 1024-page (4 MiB) ExTable (524,288 x 8-byte entries)
+ #define HWMMU_FIXED_ROOT_PAGES   3u
+-#define HWMMU_GLOBAL_POOL_PAGES  1024u
+-#define HWMMU_LOCAL_POOL_PAGES   1024u
+-#define HWMMU_EXTABLE_PAGES      1024u
+-#define HWMMU_NONGLOBAL_KERN_MAX 4096u
++#define HWMMU_GLOBAL_POOL_PAGES  2048u
++#define HWMMU_LOCAL_POOL_PAGES   2048u
++#define HWMMU_EXTABLE_PAGES      3072u
++#define HWMMU_NONGLOBAL_KERN_MAX 16384u
+ #define HWMMU_SHADOW_OFFSET      0xFFFF800000000000ULL
+ 
+ #if CSM_HWMMU_EL1
+@@ -372,6 +372,10 @@ static void HwMmuResetLocal(CSM_HWMMU_STATE *S) {
+ 
+ // Clear BOTH Global and Local shadow trees (O(dirty) bitmask clear; O(1) ASID bump when no nG=0 global PTEs!).
+ static void HwMmuResetAll(CSM_HWMMU_STATE *S) {
++  if (S->GlobalUsed == 0u && S->LocalUsed == 0u && !S->HasGlobalMapped &&
++      S->NonGlobalKernCount == 0u && !S->GlobalWrittenAny && !S->LocalWrittenAny) {
++    return;
++  }
+   for (CSM_U32 w = 0; w < 4u; w++) {
+     CSM_U64 M = S->KernHighL0Mask[w];
+     if (M != 0ULL) {
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 8469d98..540f9f9 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -76,7 +76,7 @@ _Static_assert(CSM_OFFSETOF(CSM_CPU_STATE, LapicIrrMaxVec) < 16380u, "LapicIrrMa
+ #define JIT_DEFAULT_CACHE_BYTES (64u * 1024u * 1024u)
+ #define JIT_MIN_CACHE_BYTES     (64u * 1024u)
+ #define JIT_BLOCK_SETS          32768u
+-#define JIT_BLOCK_WAYS          2u
++#define JIT_BLOCK_WAYS          4u
+ #define JIT_BLOCK_MASK          (JIT_BLOCK_SETS - 1u)
+ #define JIT_FASTMAP_BITS        16u
+ #define JIT_FASTMAP_SLOTS       (1u << JIT_FASTMAP_BITS)
+@@ -91,7 +91,7 @@ _Static_assert(CSM_OFFSETOF(CSM_CPU_STATE, LapicIrrMaxVec) < 16380u, "LapicIrrMa
+ #define JIT_MAX_EXT_FIXUPS      256u
+ #define JIT_MAX_DIRECT_EXITS    5u
+ #define JIT_MAX_SIDE_EXITS      3u
+-#define JIT_MAX_CROSS_CHAINS    8192u
++#define JIT_MAX_CROSS_CHAINS    16384u
+ #define JIT_RAS_MAX_DEPTH       16u
+ #define JIT_CODE_ALIGN          16u
+ #define JIT_MIN_FREE_BYTES      (JIT_STAGE_WORDS * 4u)
+@@ -7970,7 +7970,7 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+   }
+   if (!FoundEmpty) {
+     Way = (CSM_U32)(Ctx->BlockRepl[Slot] & (JIT_BLOCK_WAYS - 1u));
+-    Ctx->BlockRepl[Slot] ^= 1u;
++    Ctx->BlockRepl[Slot] = (CSM_U8)((Way + 1u) & (JIT_BLOCK_WAYS - 1u));
+   }
+ 
+   CSM_JIT_BLOCK *Blk = &Ctx->Blocks[Slot][Way];
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index 0d5b3d6..6945c60 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -4070,6 +4070,10 @@ CSM_U64 CsmReadMsr(CSM_MACHINE *M, CSM_U32 Msr, CSM_BOOL *Ok) {
+     case 0x0000003Au: return 0x0000000000000001ULL;  // IA32_FEATURE_CONTROL (locked, VMX off)
+     case 0x0000008Bu: return 0x0000000100000000ULL;  // IA32_BIOS_SIGN_ID (ucode rev 1)
+     case 0x000000FEu: return 0x0000000000000508ULL;  // IA32_MTRRCAP (VCNT=8, FIX=1, WC=1)
++    case 0x0000010Au:
++      // IA32_ARCH_CAPABILITIES: RDCL_NO(0) | SKIP_L1DFL_VMENTRY(3) | SSB_NO(4) | MDS_NO(5) | TAA_NO(8)
++      // Tells Windows 11 24H2 this virtual CPU is immune to Meltdown/MDS/TAA so it disables KVA Shadowing!
++      return (1ULL << 0) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 8);
+     case 0x00000174u: return Cpu->MsrSysenterCs;
+     case 0x00000175u: return Cpu->MsrSysenterEsp;
+     case 0x00000176u: return Cpu->MsrSysenterEip;
+@@ -4288,6 +4292,13 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+       A = 0x00000004u;  // ARAT (Always-Running APIC Timer)
+       break;
+ 
++    case 0x00000007u:
++      if (SubLeaf == 0u) {
++        // EDX[29]: IA32_ARCH_CAPABILITIES MSR present (exposes RDCL_NO/MDS_NO/SSB_NO/TAA_NO)
++        D = (1u << 29);
++      }
++      break;
++
+     case 0x0000000Bu: {
+       // Extended Topology Enumeration
+       CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
+-- 
+2.54.0 (Apple Git-157)
+
