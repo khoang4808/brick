@@ -316,6 +316,7 @@ static void *ui_vm_thread_main(void *arg) {
     BOOL _nearestFilter;
     uint8_t _mouseButtons;
     NSEventModifierFlags _prevModFlags;
+    uint64_t _heldKeyBits[8];
 }
 - (instancetype)initWithFrame:(NSRect)frame state:(brick_ui_state_t *)state;
 - (void)renderIfNeeded:(BOOL)force;
@@ -350,6 +351,7 @@ static void *ui_vm_thread_main(void *arg) {
     _captured      = NO;
     _mouseButtons  = 0u;
     _prevModFlags  = 0;
+    memset(_heldKeyBits, 0, sizeof(_heldKeyBits));
     _texW          = 0u;
     _texH          = 0u;
     _writeSlot     = 0u;
@@ -512,6 +514,7 @@ static void *ui_vm_thread_main(void *arg) {
     }
     _captured = capture;
     if (_captured) {
+        _prevModFlags = [NSEvent modifierFlags];
         CGAssociateMouseAndMouseCursorPosition(false);
         [NSCursor hide];
     } else {
@@ -521,7 +524,18 @@ static void *ui_vm_thread_main(void *arg) {
             _mouseButtons = 0u;
             brick_vm_push_mouse(_state->vm, 0, 0, 0u, 0);
         }
-        /* Release held modifiers in guest so Ctrl+Option release chord never sticks */
+        /* Release any keys currently held in the guest so nothing sticks on uncapture */
+        for (uint32_t w = 0u; w < 8u; w++) {
+            uint64_t bits = _heldKeyBits[w];
+            while (bits != 0ULL) {
+                uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                uint16_t sc = (uint16_t)((w << 6) | b);
+                brick_vm_push_key(_state->vm, sc, 0u, false);
+            }
+            _heldKeyBits[w] = 0ULL;
+        }
+        /* Also ensure modifier keys are released so Ctrl+Option chord never sticks */
         static const uint16_t mod_scs[] = { 0x1D, 0x11D, 0x38, 0x138, 0x2A, 0x36, 0x15B, 0x15C };
         for (size_t i = 0; i < sizeof(mod_scs) / sizeof(mod_scs[0]); i++) {
             brick_vm_push_key(_state->vm, mod_scs[i], 0u, false);
@@ -692,17 +706,25 @@ static void *ui_vm_thread_main(void *arg) {
     }
 }
 
-/* Keyboard events -> PS/2 Set-1 scancode + ASCII */
+/* Keyboard events -> PS/2 Set-1 scancode + ASCII (only while input is captured) */
 - (void)keyDown:(NSEvent *)event {
+    if (!_captured) {
+        return;
+    }
     uint16_t sc = mac_keycode_to_ps2(event.keyCode);
-    if (sc != 0u) {
+    if (sc != 0u && sc < 512u) {
+        _heldKeyBits[sc >> 6] |= (1ULL << (sc & 63u));
         brick_vm_push_key(_state->vm, sc, event_ascii(event), true);
     }
 }
 
 - (void)keyUp:(NSEvent *)event {
+    if (!_captured) {
+        return;
+    }
     uint16_t sc = mac_keycode_to_ps2(event.keyCode);
-    if (sc != 0u) {
+    if (sc != 0u && sc < 512u) {
+        _heldKeyBits[sc >> 6] &= ~(1ULL << (sc & 63u));
         brick_vm_push_key(_state->vm, sc, 0u, false);
     }
 }
@@ -710,7 +732,7 @@ static void *ui_vm_thread_main(void *arg) {
 - (void)flagsChanged:(NSEvent *)event {
     NSEventModifierFlags cur = event.modifierFlags;
 
-    /* Ctrl + Option releases pointer capture cleanly */
+    /* Ctrl + Option releases pointer + keyboard capture cleanly */
     if (_captured &&
         (cur & (NSEventModifierFlagControl | NSEventModifierFlagOption)) ==
         (NSEventModifierFlagControl | NSEventModifierFlagOption)) {
@@ -719,9 +741,14 @@ static void *ui_vm_thread_main(void *arg) {
         return;
     }
 
+    if (!_captured) {
+        _prevModFlags = cur;
+        return;
+    }
+
     uint16_t kc = event.keyCode;
     uint16_t sc = mac_keycode_to_ps2(kc);
-    if (sc != 0u) {
+    if (sc != 0u && sc < 512u) {
         BOOL down = NO;
         switch (kc) {
             case kVK_Shift:
@@ -746,6 +773,11 @@ static void *ui_vm_thread_main(void *arg) {
             default:
                 down = (cur > _prevModFlags);
                 break;
+        }
+        if (down) {
+            _heldKeyBits[sc >> 6] |= (1ULL << (sc & 63u));
+        } else {
+            _heldKeyBits[sc >> 6] &= ~(1ULL << (sc & 63u));
         }
         brick_vm_push_key(_state->vm, sc, 0u, down);
     }
