@@ -32,7 +32,7 @@ static void print_usage(const char *prog) {
             "  --hdd <path>               Optional raw SATA hard disk image (read/write; UEFI GPT ESP bootable)\n"
             "  --create-hdd <path> <GiB>  Create a new sparse raw HDD image and exit\n"
             "  --guest-bin <path>         Path to brick-guest.bin EL1 payload (default: next to binary)\n"
-            "  --ram <MiB>                Guest RAM in MiB (default: 4096)\n"
+            "  --ram <MiB>                Guest RAM in MiB (default: 8192)\n"
             "  --cpus <1..4>              Number of guest x86/x64 vCPUs (default: 2)\n"
             "  --boot <mode>              auto | bios | uefi | uefi32 (default: auto)\n"
             "  --boot-order <dev>         auto | iso | hdd (default: auto)\n"

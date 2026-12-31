@@ -91,6 +91,7 @@ struct brick_vm {
     /* Runtime stats */
     bool               tso_active;
     _Atomic uint64_t   hvc_count;
+    _Atomic uint64_t   hvc_op_counts[24];
     double             run_start_sec;
     uint64_t           boot_mach_time;
     uint64_t           guest_panic_code;

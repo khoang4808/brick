@@ -86,3 +86,41 @@ and patched in lexical order using the patches in this directory, keeping
    - Replaces the `ROUNDPS`/`PD`/`SS`/`SD` MXCSR rounding-mode `TST`+`B.NE` bail with
      `UBFX`+`CBNZ` so live `NZCV` is never clobbered, and calls `JitDiscardVirtCc(E)` when
      `POPCNT` or `PTEST` flags are dead.
+
+9. **`0009-hwmmu-exact-smc-tracking-and-fast-cr3.patch`**
+   - Eliminates 1 GiB modulo aliasing in `AuroraCsmHwMmu.c`'s SMC write-tracking bloom filter
+     (which previously caused ~7,200 full `HwMmuResetAll()` global shadow-tree flushes per vCPU
+     during an 8 GiB Windows 11 boot) by tracking writable 2 MiB kernel superpages in an exact
+     16 GiB bitmap + 4,096-entry L2 slot table (`GlobalWritten2M`) and writable 4 KiB kernel
+     pages in an exact 16 GiB bitmap + 131K-entry 4-way reverse map (`GlobalWritten4KRev[32768][4]`)
+     with a `GlobalL3BaseVa` surgical L3 pool scan fallback — revoking only the single matching
+     L2/L3 entry with `tlbi vaae1` (reducing `fills2M` re-traps by **196×**, from 267k to 1.36k).
+   - Adds a 512-byte dirty-word summary bitmap (`LocalWrittenSummary[64]`) so `HwMmuResetLocal()`
+     clears `LocalWrittenBloom` in O(dirty words) on `MOV CR3` instead of zeroing 32 KiB per
+     context switch.
+   - Skips the `UserL0` walk on upper-half kernel `INVLPG`, widens the sibling zero-walk shadow-PTE
+     prefill window from 16 to 32 pages (128 KiB), expands `ExTable` to 4,096 pages (2.09M entries),
+     and serializes `SmcCodeMarkRing[256]` writes on SMP with `M->SmcRingLock`.
+
+10. **`0010-jit-scale-cache-and-hot-win11-ops.patch`**
+    - Eliminates desktop JIT code-cache thrashing (previously 37–68 full cache resets and ~43M
+      block recompilations in 60s on Windows 11) by compacting `CSM_JIT_BLOCK` (160B → 88B via
+      32-bit `CodeBase` word offsets and 12-bit same-page target offsets), scaling the block cache
+      4× to **524,288 slots** (`65,536 sets × 8 ways` with second-chance clock replacement and
+      improved hash mixing), doubling `FastMap` to **128K slots** (`JIT_FASTMAP_BITS = 17`),
+      expanding all BSP and AP JIT code caches to **126 MiB**, recovering cross-page shared-DLL
+      blocks across `MOV CR3` via `PhysPage2Idx`, and batching `JitUnpatchCrossChains` I-cache
+      invalidations.
+    - Adds JIT fast paths for top measured Windows 11 desktop unjitted opcodes (verified across
+      267,080/267,080 JIT-vs-Interpreter differential cases):
+      - Ring-0 `STI` (`0xFB`): inline no-op when `IF=1`, inline `IF=1` when `LapicIrrMaxVec |
+        IrqCheckPending == 0`, bailing to interpreter only when an IRQ is actually pending
+        (paired with `PicUpdateCascade` setting `IrqCheckPending` for legacy PIC).
+      - 8-bit `LOCK` atomics via `LDAXRB`/`STLXRB`: `LOCK INC/DEC m8` (`0xFE /0,/1`),
+        `LOCK ALU m8, imm8` (`0x80`), and `LOCK ALU m8, r8` (`0x00/08/20/28/30`).
+      - 8-bit & 16-bit `ADC`/`SBB` (`0x10..15`, `0x18..1D`, `0x80..83 /2,/3`).
+      - SSE4.2 `PCMPISTRI` (`66 0F 3A 63`, all 32 `EqualEach` 8-bit & 16-bit variants using
+        branchless AArch64 NEON `CMEQ`+`SHRN`+`RBIT`+`CLZ`).
+    - Adds lock-free fast paths in `AuroraCsmDevices.c` for ACPI `PM_TMR` (`0x0608..0x060B`) and
+      running `HPET` main counter (`0x0F0`) reads so AP vCPUs never stall behind `CsmDevLock`
+      during disk I/O.

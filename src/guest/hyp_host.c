@@ -59,7 +59,10 @@ static inline uint64_t brick_hvc(uint64_t op, uint64_t a1, uint64_t a2,
  * ------------------------------------------------------------------------- */
 
 static CSM_U64 hyp_get_disk_size(void *ctx, CSM_U32 drive_id) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
+    if (g && g->sh && drive_id < 2u) {
+        return g->sh->disk_size[drive_id];
+    }
     return brick_hvc(BRICK_HVC_DISK_SIZE, (uint64_t)drive_id, 0, 0, 0, 0, NULL);
 }
 
@@ -404,13 +407,22 @@ static CSM_U32 hyp_net_rx(void *ctx, CSM_U8 *out_frame, CSM_U32 max_len) {
 }
 
 static CSM_BOOL hyp_net_link_up(void *ctx) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
+    if (g && g->sh) {
+        return __atomic_load_n(&g->sh->net_link_up, __ATOMIC_ACQUIRE) ? CSM_TRUE : CSM_FALSE;
+    }
     return brick_hvc(BRICK_HVC_NET_INFO, 0, 0, 0, 0, 0, NULL) ? CSM_TRUE : CSM_FALSE;
 }
 
 static void hyp_net_get_mac(void *ctx, CSM_U8 out_mac[6]) {
-    (void)ctx;
+    brick_guest_ctx_t *g = (brick_guest_ctx_t *)ctx;
     if (!out_mac) {
+        return;
+    }
+    if (g && g->sh) {
+        for (int i = 0; i < 6; i++) {
+            out_mac[i] = g->sh->net_mac[i];
+        }
         return;
     }
     uint64_t mac_lo = 0;

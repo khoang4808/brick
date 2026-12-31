@@ -1,0 +1,534 @@
+From ac871d3d8b3b14843823c78469ebcb4594e1bfad Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Thu, 31 Dec 2026 14:04:31 +0700
+Subject: [PATCH 1/2] AuroraCsm: surgical HWMMU SMC revocation, O(dirty) CR3
+ bloom clear, 32-page prefill, and SMP ring lock
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmHwMmu.c   | 332 +++++++++++++++++++++++++++++++++++++--------
+ AuroraCsmJitA64.c  |   8 +-
+ AuroraCsmMachine.h |   3 +-
+ 3 files changed, 282 insertions(+), 61 deletions(-)
+
+diff --git a/AuroraCsmHwMmu.c b/AuroraCsmHwMmu.c
+index 53cc48b..f59374d 100644
+--- a/AuroraCsmHwMmu.c
++++ b/AuroraCsmHwMmu.c
+@@ -46,12 +46,29 @@
+ #define HWMMU_FIXED_ROOT_PAGES   3u
+ #define HWMMU_GLOBAL_POOL_PAGES  2048u
+ #define HWMMU_LOCAL_POOL_PAGES   2048u
+-#define HWMMU_EXTABLE_PAGES      3072u
++#define HWMMU_EXTABLE_PAGES      4096u
+ #define HWMMU_NONGLOBAL_KERN_MAX 16384u
+ #define HWMMU_SHADOW_OFFSET      0xFFFF800000000000ULL
+ 
++// Exact 16 GiB physical-page SMC write-tracking tables (zero modulo aliasing up to 16 GiB RAM!)
++#define HWMMU_GW2M_MAX           4096u
++#define HWMMU_GW4K_WORDS         65536u
++#define HWMMU_GW4K_REV_SETS      32768u
++#define HWMMU_GW4K_REV_WAYS      4u
++
+ #if CSM_HWMMU_EL1
+ 
++typedef struct {
++  CSM_U64  Phys2M;
++  CSM_U64  Shadow2M;
++  CSM_U64 *L2Slot;
++} HWMMU_GW2M_ENT;
++
++typedef struct {
++  CSM_U32  PhysIdx;     // GuestPhysPage >> 12
++  CSM_U32  PteIdPlus1;  // 0 = empty; else ((GlobalPoolPageIdx << 9) | I3) + 1
++} HWMMU_GW4K_REV;
++
+ typedef struct CSM_HWMMU_STATE {
+   CSM_MACHINE *Machine;
+   CSM_U32      VcpuId;
+@@ -90,12 +107,25 @@ typedef struct CSM_HWMMU_STATE {
+   CSM_U64     *NonGlobalKernPtes[HWMMU_NONGLOBAL_KERN_MAX];
+   CSM_U32      NonGlobalKernCount;
+ 
+-  // 256K-bit (1 GiB exact) physical-page bloom filters of writable shadow mappings for O(1) SMC check
+-  CSM_U64      GlobalWrittenBloom[4096];
+-  CSM_U64      LocalWrittenBloom[4096];
+-  CSM_BOOL     GlobalWrittenAny;
+-  CSM_BOOL     LocalWrittenAny;
+-  CSM_BOOL     HasGlobalMapped;
++  // Exact 16 GiB writable-mapping trackers for surgical per-page/2M SMC revocation (zero Global flushes!)
++  CSM_U64        GlobalWritten2MBmp[128];
++  HWMMU_GW2M_ENT GlobalWritten2M[HWMMU_GW2M_MAX];
++  CSM_U32        GlobalWritten2MCount;
++  CSM_BOOL       GlobalWritten2MOverflow;
++
++  CSM_U64        GlobalL3BaseVa[HWMMU_GLOBAL_POOL_PAGES];
++  CSM_U64        GlobalWritten4K[HWMMU_GW4K_WORDS];
++  CSM_U64        GlobalWritten4KSummary[HWMMU_GW4K_WORDS / 64u];
++  HWMMU_GW4K_REV GlobalWritten4KRev[HWMMU_GW4K_REV_SETS][HWMMU_GW4K_REV_WAYS];
++  CSM_U64        GlobalWritten4KRevDirty[HWMMU_GW4K_REV_SETS / 64u];
++  CSM_U64        GlobalWritten4KRevOverflow[HWMMU_GW4K_REV_SETS / 64u];
++
++  // Local writable bloom filter with 512-byte dirty-word summary for O(dirty) clear on MOV CR3
++  CSM_U64        LocalWrittenBloom[4096];
++  CSM_U64        LocalWrittenSummary[64];
++  CSM_BOOL       GlobalWrittenAny;
++  CSM_BOOL       LocalWrittenAny;
++  CSM_BOOL       HasGlobalMapped;
+ 
+   // Currently loaded TTBR1_EL1 & mode tracking
+   CSM_U64      LoadedTtbr1;
+@@ -279,16 +309,130 @@ static inline CSM_U64 *AllocLocalPtPage(CSM_HWMMU_STATE *S) {
+   return Pg;
+ }
+ 
+-static inline void MarkBloom(CSM_U64 Bloom[4096], CSM_U64 PhysPage) {
++static inline void MarkLocalBloom(CSM_HWMMU_STATE *S, CSM_U64 PhysPage) {
+   CSM_U32 Idx = (CSM_U32)((PhysPage >> 12) & 0x3FFFFu);
+-  Bloom[Idx >> 6] |= (1ULL << (Idx & 63u));
++  CSM_U32 W   = Idx >> 6;
++  S->LocalWrittenBloom[W] |= (1ULL << (Idx & 63u));
++  S->LocalWrittenSummary[W >> 6] |= (1ULL << (W & 63u));
++  S->LocalWrittenAny = CSM_TRUE;
+ }
+ 
+-static inline void MarkBloom2M(CSM_U64 Bloom[4096], CSM_U64 Phys2M) {
++static inline void MarkLocalBloom2M(CSM_HWMMU_STATE *S, CSM_U64 Phys2M) {
+   CSM_U32 Word = (CSM_U32)(((Phys2M >> 12) & 0x3FFFFu) >> 6); // 8-word aligned (512 pages)
+   for (CSM_U32 k = 0; k < 8u; k++) {
+-    Bloom[Word + k] = ~0ULL;
++    S->LocalWrittenBloom[Word + k] = ~0ULL;
++  }
++  S->LocalWrittenSummary[Word >> 6] |= (0xFFULL << (Word & 63u));
++  S->LocalWrittenAny = CSM_TRUE;
++}
++
++static inline CSM_BOOL TestLocalBloom(const CSM_HWMMU_STATE *S, CSM_U64 PhysPage) {
++  CSM_U32 Idx = (CSM_U32)((PhysPage >> 12) & 0x3FFFFu);
++  return ((S->LocalWrittenBloom[Idx >> 6] & (1ULL << (Idx & 63u))) != 0ULL);
++}
++
++static inline void ClearLocalBloom(CSM_HWMMU_STATE *S) {
++  if (!S->LocalWrittenAny) {
++    return;
++  }
++  for (CSM_U32 s = 0u; s < 64u; s++) {
++    CSM_U64 M = S->LocalWrittenSummary[s];
++    if (M == 0ULL) continue;
++    S->LocalWrittenSummary[s] = 0ULL;
++    CSM_U32 Base = s << 6;
++    while (M != 0ULL) {
++      CSM_U32 Bit = (CSM_U32)__builtin_ctzll(M);
++      S->LocalWrittenBloom[Base + Bit] = 0ULL;
++      M &= (M - 1ULL);
++    }
++  }
++  S->LocalWrittenAny = CSM_FALSE;
++}
++
++static inline void MarkGlobalWritten2M(CSM_HWMMU_STATE *S, CSM_U64 Phys2M,
++                                       CSM_U64 Shadow2M, CSM_U64 *L2Slot) {
++  CSM_U32 B2M = (CSM_U32)((Phys2M >> 21) & 0x1FFFu);
++  S->GlobalWritten2MBmp[B2M >> 6] |= (1ULL << (B2M & 63u));
++  if (S->GlobalWritten2MCount < HWMMU_GW2M_MAX) {
++    HWMMU_GW2M_ENT *E = &S->GlobalWritten2M[S->GlobalWritten2MCount++];
++    E->Phys2M   = Phys2M;
++    E->Shadow2M = Shadow2M;
++    E->L2Slot   = L2Slot;
++  } else {
++    S->GlobalWritten2MOverflow = CSM_TRUE;
++  }
++  S->GlobalWrittenAny = CSM_TRUE;
++}
++
++static inline void MarkGlobalWritten4K(CSM_HWMMU_STATE *S, CSM_U64 PhysPage,
++                                       CSM_U64 *L3, CSM_U32 I3) {
++  CSM_U32 PhysIdx    = (CSM_U32)(PhysPage >> 12);
++  CSM_U32 Idx        = PhysIdx & 0x3FFFFFu; // Exact up to 16 GiB RAM
++  CSM_U32 W          = Idx >> 6;
++  S->GlobalWritten4K[W] |= (1ULL << (Idx & 63u));
++  S->GlobalWritten4KSummary[W >> 6] |= (1ULL << (W & 63u));
++
++  CSM_U32 PgIdx      = (CSM_U32)(((CSM_U8 *)L3 - S->GlobalPool) >> 12);
++  CSM_U32 PteIdPlus1 = ((PgIdx << 9) | (I3 & 511u)) + 1u;
++  CSM_U32 Set        = PhysIdx & (HWMMU_GW4K_REV_SETS - 1u);
++  HWMMU_GW4K_REV *Way = S->GlobalWritten4KRev[Set];
++  CSM_BOOL Placed    = CSM_FALSE;
++  for (CSM_U32 k = 0u; k < HWMMU_GW4K_REV_WAYS; k++) {
++    if (Way[k].PteIdPlus1 == PteIdPlus1 && Way[k].PhysIdx == PhysIdx) {
++      Placed = CSM_TRUE;
++      break;
++    }
++    if (Way[k].PteIdPlus1 == 0u) {
++      Way[k].PhysIdx    = PhysIdx;
++      Way[k].PteIdPlus1 = PteIdPlus1;
++      S->GlobalWritten4KRevDirty[Set >> 6] |= (1ULL << (Set & 63u));
++      Placed = CSM_TRUE;
++      break;
++    }
++  }
++  if (!Placed) {
++    S->GlobalWritten4KRevOverflow[Set >> 6] |= (1ULL << (Set & 63u));
++  }
++  S->GlobalWrittenAny = CSM_TRUE;
++}
++
++static inline void ClearGlobalWritten(CSM_HWMMU_STATE *S) {
++  if (S->GlobalUsed > 0u) {
++    CsmZeroMem(S->GlobalL3BaseVa, (CSM_SIZE)S->GlobalUsed * sizeof(CSM_U64));
++  }
++  if (!S->GlobalWrittenAny) {
++    return;
++  }
++  if (S->GlobalWritten2MCount > 0u || S->GlobalWritten2MOverflow) {
++    CsmZeroMem(S->GlobalWritten2MBmp, sizeof(S->GlobalWritten2MBmp));
++    S->GlobalWritten2MCount    = 0u;
++    S->GlobalWritten2MOverflow = CSM_FALSE;
++  }
++  for (CSM_U32 s = 0u; s < (HWMMU_GW4K_WORDS / 64u); s++) {
++    CSM_U64 M = S->GlobalWritten4KSummary[s];
++    if (M == 0ULL) continue;
++    S->GlobalWritten4KSummary[s] = 0ULL;
++    CSM_U32 Base = s << 6;
++    while (M != 0ULL) {
++      CSM_U32 Bit = (CSM_U32)__builtin_ctzll(M);
++      S->GlobalWritten4K[Base + Bit] = 0ULL;
++      M &= (M - 1ULL);
++    }
++  }
++  for (CSM_U32 s = 0u; s < (HWMMU_GW4K_REV_SETS / 64u); s++) {
++    CSM_U64 M = S->GlobalWritten4KRevDirty[s];
++    if (M != 0ULL) {
++      S->GlobalWritten4KRevDirty[s] = 0ULL;
++      CSM_U32 Base = s << 6;
++      while (M != 0ULL) {
++        CSM_U32 Bit = (CSM_U32)__builtin_ctzll(M);
++        CsmZeroMem(S->GlobalWritten4KRev[Base + Bit], sizeof(S->GlobalWritten4KRev[0]));
++        M &= (M - 1ULL);
++      }
++    }
++    S->GlobalWritten4KRevOverflow[s] = 0ULL;
+   }
++  S->GlobalWrittenAny = CSM_FALSE;
+ }
+ 
+ static inline CSM_BOOL HasCodeIn2M(const CSM_MACHINE *M, CSM_U64 Phys2M) {
+@@ -308,11 +452,6 @@ static inline CSM_BOOL HasCodeIn2M(const CSM_MACHINE *M, CSM_U64 Phys2M) {
+   return CSM_FALSE;
+ }
+ 
+-static inline CSM_BOOL TestBloom(const CSM_U64 Bloom[4096], CSM_U64 PhysPage) {
+-  CSM_U32 Idx = (CSM_U32)((PhysPage >> 12) & 0x3FFFFu);
+-  return ((Bloom[Idx >> 6] & (1ULL << (Idx & 63u))) != 0ULL);
+-}
+-
+ // Clear all local/user/non-global shadow mappings & advance rolling 16-bit ASID.
+ // Keeps GlobalPool (PTE.G == 1 kernel mappings with nG=0) 100% intact & hot in HW TLB!
+ static void HwMmuResetLocal(CSM_HWMMU_STATE *S) {
+@@ -350,10 +489,7 @@ static void HwMmuResetLocal(CSM_HWMMU_STATE *S) {
+ 
+   // 4. O(1) Local pool reset (pages are zeroed lazily on allocation!)
+   S->LocalUsed = 0u;
+-  if (S->LocalWrittenAny) {
+-    CsmZeroMem(S->LocalWrittenBloom, sizeof(S->LocalWrittenBloom));
+-    S->LocalWrittenAny = CSM_FALSE;
+-  }
++  ClearLocalBloom(S);
+ 
+   // 5. Advance rolling ASID pair (zero TLBI until 16-bit ASID wraps every ~32K CR3 switches!)
+   if (S->KernAsid + 2u >= S->AsidMax) {
+@@ -409,14 +545,8 @@ static void HwMmuResetAll(CSM_HWMMU_STATE *S) {
+       M &= (M - 1ULL);
+     }
+   }
+-  if (S->GlobalWrittenAny) {
+-    CsmZeroMem(S->GlobalWrittenBloom, sizeof(S->GlobalWrittenBloom));
+-    S->GlobalWrittenAny = CSM_FALSE;
+-  }
+-  if (S->LocalWrittenAny) {
+-    CsmZeroMem(S->LocalWrittenBloom, sizeof(S->LocalWrittenBloom));
+-    S->LocalWrittenAny = CSM_FALSE;
+-  }
++  ClearGlobalWritten(S);
++  ClearLocalBloom(S);
+   S->GlobalUsed         = 0u;
+   S->LocalUsed          = 0u;
+   S->NonGlobalKernCount = 0u;
+@@ -437,6 +567,90 @@ static void HwMmuResetAll(CSM_HWMMU_STATE *S) {
+   S->StatFlushAll++;
+ }
+ 
++// Surgically revoke any writable global shadow mapping (2 MiB block or 4 KiB leaf)
++// aliasing a newly marked code page without flushing the rest of the kernel shadow tree.
++// Returns TRUE if a full HwMmuResetAll() fallback was required.
++static CSM_BOOL HwMmuRevokeGlobalCodePage(CSM_HWMMU_STATE *S, CSM_U64 PhysPage) {
++  if (!S->GlobalWrittenAny) {
++    return CSM_FALSE;
++  }
++
++  // 1. Check exact 16 GiB 2 MiB writable-block bitmap (1 KiB — stays hot in L1!)
++  CSM_U32 B2M = (CSM_U32)((PhysPage >> 21) & 0x1FFFu);
++  if ((S->GlobalWritten2MBmp[B2M >> 6] & (1ULL << (B2M & 63u))) != 0ULL) {
++    if (S->GlobalWritten2MOverflow) {
++      HwMmuResetAll(S);
++      return CSM_TRUE;
++    }
++    CSM_U64 Phys2M = PhysPage & ~0x1FFFFFULL;
++    CSM_U32 i = 0u;
++    while (i < S->GlobalWritten2MCount) {
++      HWMMU_GW2M_ENT *E = &S->GlobalWritten2M[i];
++      if (E->Phys2M == Phys2M) {
++        // Only clear if still a 2 MiB L2 Block descriptor (never clobber an L3 Table split!)
++        if (((*E->L2Slot) & 3ULL) == 1ULL) {
++          *E->L2Slot = 0ULL;
++          HwTlbiVaae1(E->Shadow2M);
++        }
++        S->GlobalWritten2M[i] = S->GlobalWritten2M[--S->GlobalWritten2MCount];
++      } else {
++        i++;
++      }
++    }
++    if (S->Machine && S->Machine->RamSize <= (15ULL << 30)) {
++      S->GlobalWritten2MBmp[B2M >> 6] &= ~(1ULL << (B2M & 63u));
++    }
++  }
++
++  // 2. Check exact 16 GiB 4 KiB writable-page bitmap + 131K 4-way reverse map (zero-flush L3 scan on overflow!)
++  CSM_U32 PhysIdx = (CSM_U32)(PhysPage >> 12);
++  CSM_U32 Idx     = PhysIdx & 0x3FFFFFu;
++  CSM_U32 W       = Idx >> 6;
++  CSM_U64 Bit     = 1ULL << (Idx & 63u);
++  if ((S->GlobalWritten4K[W] & Bit) != 0ULL) {
++    CSM_U32 Set = PhysIdx & (HWMMU_GW4K_REV_SETS - 1u);
++    HWMMU_GW4K_REV *Way = S->GlobalWritten4KRev[Set];
++    for (CSM_U32 k = 0u; k < HWMMU_GW4K_REV_WAYS; k++) {
++      if (Way[k].PteIdPlus1 != 0u && Way[k].PhysIdx == PhysIdx) {
++        CSM_U32 PteId = Way[k].PteIdPlus1 - 1u;
++        CSM_U32 PgIdx = PteId >> 9;
++        CSM_U32 I3    = PteId & 511u;
++        CSM_U64 *L3   = (CSM_U64 *)(S->GlobalPool + ((CSM_SIZE)PgIdx << 12));
++        if ((L3[I3] & 1ULL) != 0ULL) {
++          L3[I3] = 0ULL;
++          HwTlbiVaae1(S->GlobalL3BaseVa[PgIdx] | ((CSM_U64)I3 << 12));
++        }
++        Way[k].PteIdPlus1 = 0u;
++      }
++    }
++    if ((S->GlobalWritten4KRevOverflow[Set >> 6] & (1ULL << (Set & 63u))) != 0ULL) {
++      // Surgical L3 pool scan for any overflowed alias — avoids HwMmuResetAll() completely!
++      CSM_U8 *HostPtr = S->Machine ? CsmPhysGetRamPagePtr(S->Machine, PhysPage) : NULL;
++      if (HostPtr != NULL) {
++        CSM_U64 WantPa = ((CSM_U64)(CSM_SIZE)HostPtr & 0x0000FFFFFFFFF000ULL) | 1ULL;
++        for (CSM_U32 PgIdx = 0u; PgIdx < S->GlobalUsed; PgIdx++) {
++          CSM_U64 BaseVa = S->GlobalL3BaseVa[PgIdx];
++          if (BaseVa == 0ULL) continue;
++          CSM_U64 *L3 = (CSM_U64 *)(S->GlobalPool + ((CSM_SIZE)PgIdx << 12));
++          for (CSM_U32 i = 0u; i < 512u; i++) {
++            if ((L3[i] & 0x0000FFFFFFFFF001ULL) == WantPa) {
++              L3[i] = 0ULL;
++              HwTlbiVaae1(BaseVa | ((CSM_U64)i << 12));
++            }
++          }
++        }
++      } else {
++        HwMmuResetAll(S);
++        return CSM_TRUE;
++      }
++    }
++    if (S->Machine && S->Machine->RamSize <= (15ULL << 30)) {
++      S->GlobalWritten4K[W] &= ~Bit;
++    }
++  }
++  return CSM_FALSE;
++}
++
+ // Install a native ARM64 2 MiB L2 Block descriptor into TTBR1 shadow tree.
+ // Returns TRUE if installed/upgraded, FALSE if L2 slot is already split or pool full.
+ static CSM_BOOL HwMmuInstallBlock2M(CSM_HWMMU_STATE *S, CSM_U64 Shadow2M,
+@@ -510,8 +724,8 @@ static CSM_BOOL HwMmuInstallBlock2M(CSM_HWMMU_STATE *S, CSM_U64 Shadow2M,
+     S->NonGlobalKernPtes[S->NonGlobalKernCount++] = &L2[I2];
+   }
+   if (Writable) {
+-    if (UseGlobalPool) { MarkBloom2M(S->GlobalWrittenBloom, Phys2M); S->GlobalWrittenAny = CSM_TRUE; }
+-    else               { MarkBloom2M(S->LocalWrittenBloom, Phys2M);  S->LocalWrittenAny  = CSM_TRUE; }
++    if (UseGlobalPool) MarkGlobalWritten2M(S, Phys2M, Shadow2M, &L2[I2]);
++    else               MarkLocalBloom2M(S, Phys2M);
+   }
+ 
+   L2[I2] = NewBlk;
+@@ -576,6 +790,9 @@ static CSM_BOOL HwMmuInstallLeaf(CSM_HWMMU_STATE *S, CSM_U64 ShadowVa,
+     CSM_BOOL WasBlk = ((L2[I2] & 3ULL) == 1ULL);
+     L3 = UseGlobalPool ? AllocGlobalPtPage(S) : AllocLocalPtPage(S);
+     if (!L3) return CSM_FALSE;
++    if (UseGlobalPool) {
++      S->GlobalL3BaseVa[(CSM_U32)(((CSM_U8 *)L3 - S->GlobalPool) >> 12)] = ShadowVa & ~0x1FFFFFULL;
++    }
+     if (WasBlk) {
+       // ARMv8 Break-Before-Make: replace 2 MiB block with L3 table cleanly
+       L2[I2] = 0ULL;
+@@ -611,13 +828,8 @@ static CSM_BOOL HwMmuInstallLeaf(CSM_HWMMU_STATE *S, CSM_U64 ShadowVa,
+     S->NonGlobalKernPtes[S->NonGlobalKernCount++] = &L3[I3];
+   }
+   if (Writable && GuestPhysPage != ~0ULL) {
+-    if (UseGlobalPool) {
+-      MarkBloom(S->GlobalWrittenBloom, GuestPhysPage);
+-      S->GlobalWrittenAny = CSM_TRUE;
+-    } else {
+-      MarkBloom(S->LocalWrittenBloom, GuestPhysPage);
+-      S->LocalWrittenAny = CSM_TRUE;
+-    }
++    if (UseGlobalPool) MarkGlobalWritten4K(S, GuestPhysPage, L3, I3);
++    else               MarkLocalBloom(S, GuestPhysPage);
+   }
+ 
+   L3[I3] = NewPte;
+@@ -958,20 +1170,20 @@ static CSM_BOOL HwMmuDemandFill(CSM_HWMMU_STATE *S, CSM_CPU_STATE *Cpu,
+     }
+   }
+ 
+-  // Batched 16-page (64 KiB) zero-walk sibling shadow-PTE prefill!
++  // Batched 32-page (128 KiB) zero-walk sibling shadow-PTE prefill!
+   // Strictly architectural: NEVER sets A/D bits on unaccessed/clean guest PTEs,
+   // NEVER maps SMC code pages writable, and NEVER maps MMIO or seam guard pages!
+   if (L3 != NULL && !IsLarge) {
+     CSM_U32  I0            = (CSM_U32)((ShadowVa >> 39) & 0x1FFu);
+     CSM_U32  I3            = (CSM_U32)((ShadowVa >> 12) & 0x1FFu);
+-    CSM_U32  WinLo         = I3 & ~15u;
++    CSM_U32  WinLo         = I3 & ~31u;
+     CSM_BOOL UseGlobalPool = (!Cpl3 && I0 < 256u);
+     CSM_U64  Shadow2M      = ShadowVa & ~0x1FFFFFULL;
+     CSM_U32  Prefilled     = 0u;
+ 
+     if (PrefillPt64 != NULL) {
+       CSM_BOOL UpperHalfKern = (!Cpl3 && Is64 && PagingOn && GuestVa >= 0xFFFF800000000000ULL);
+-      for (CSM_U32 k = WinLo; k < WinLo + 16u; k++) {
++      for (CSM_U32 k = WinLo; k < WinLo + 32u; k++) {
+         if (k == I3 || L3[k] != 0ULL) continue;
+         CSM_U64 SibShadow = Shadow2M | ((CSM_U64)k << 12);
+         if (SibShadow == 0xFFFFFFFFFFFFF000ULL || SibShadow == 0xFFFF7FFFFFFFF000ULL) continue;
+@@ -1005,16 +1217,16 @@ static CSM_BOOL HwMmuDemandFill(CSM_HWMMU_STATE *S, CSM_CPU_STATE *Cpu,
+         if (SibIsGlobalKern) S->HasGlobalMapped = CSM_TRUE;
+         if (UseGlobalPool && !SibIsGlobalKern) S->NonGlobalKernPtes[S->NonGlobalKernCount++] = &L3[k];
+         if (SibMapRw && !SibLfb) {
+-          if (UseGlobalPool) { MarkBloom(S->GlobalWrittenBloom, SibPhys); S->GlobalWrittenAny = CSM_TRUE; }
+-          else               { MarkBloom(S->LocalWrittenBloom, SibPhys);  S->LocalWrittenAny  = CSM_TRUE; }
++          if (UseGlobalPool) MarkGlobalWritten4K(S, SibPhys, L3, k);
++          else               MarkLocalBloom(S, SibPhys);
+         }
+         L3[k] = SibArmPte;
+         Prefilled++;
+       }
+     } else if (!PagingOn && !IsLfb) {
+-      // Non-paged 32-bit flat mode: prefill up to 16 contiguous RAM pages in the same L3 table!
++      // Non-paged 32-bit flat mode: prefill up to 32 contiguous RAM pages in the same L3 table!
+       CSM_U64 Guest2M = GuestVa & ~0x1FFFFFULL;
+-      for (CSM_U32 k = WinLo; k < WinLo + 16u; k++) {
++      for (CSM_U32 k = WinLo; k < WinLo + 32u; k++) {
+         if (k == I3 || L3[k] != 0ULL) continue;
+         CSM_U64 SibPhys = Guest2M | ((CSM_U64)k << 12);
+         if (SibPhys >= 0xFFFFF000ULL) continue;
+@@ -1027,8 +1239,7 @@ static CSM_BOOL HwMmuDemandFill(CSM_HWMMU_STATE *S, CSM_CPU_STATE *Cpu,
+                              (1ULL << 10) | (3ULL << 8) | SibAp |
+                              ((CSM_U64)S->AttrIdxWb << 2) | 0x3ULL;
+         if (SibMapRw) {
+-          MarkBloom(S->LocalWrittenBloom, SibPhys);
+-          S->LocalWrittenAny = CSM_TRUE;
++          MarkLocalBloom(S, SibPhys);
+         }
+         L3[k] = SibArmPte;
+         Prefilled++;
+@@ -1398,22 +1609,23 @@ void CsmHwMmuPrepareRun(CSM_MACHINE *M, CSM_CPU_STATE *Cpu, CSM_BOOL Cpl3) {
+     CSM_U32 CurGen = __atomic_load_n(&M->CodePageMarkGen, __ATOMIC_ACQUIRE);
+     if (CurGen != S->LastCodeMarkGen) {
+       CSM_U32 Delta = CurGen - S->LastCodeMarkGen;
+-      if (Delta > 64u) {
++      if (Delta > 256u) {
+         HwMmuResetAll(S);
+       } else {
+-        CSM_BOOL NeedAll = CSM_FALSE, NeedLocal = CSM_FALSE;
++        CSM_BOOL NeedLocal = CSM_FALSE;
+         for (CSM_U32 g = S->LastCodeMarkGen; g != CurGen; g++) {
+-          CSM_U64 Pg = __atomic_load_n(&M->SmcCodeMarkRing[g & 63u], __ATOMIC_RELAXED);
+-          if (S->GlobalWrittenAny && TestBloom(S->GlobalWrittenBloom, Pg)) {
+-            NeedAll = CSM_TRUE;
++          CSM_U64 Pg = __atomic_load_n(&M->SmcCodeMarkRing[g & 255u], __ATOMIC_RELAXED);
++          if (HwMmuRevokeGlobalCodePage(S, Pg)) {
++            NeedLocal = CSM_FALSE; // ResetAll already wiped local tree too
+             break;
+           }
+-          if (S->LocalWrittenAny && TestBloom(S->LocalWrittenBloom, Pg)) {
++          if (S->LocalWrittenAny && TestLocalBloom(S, Pg)) {
+             NeedLocal = CSM_TRUE;
+           }
+         }
+-        if (NeedAll)        HwMmuResetAll(S);
+-        else if (NeedLocal) HwMmuResetLocal(S);
++        if (NeedLocal) {
++          HwMmuResetLocal(S);
++        }
+       }
+       S->LastCodeMarkGen = CurGen;
+     }
+@@ -1520,7 +1732,10 @@ void CsmHwMmuFlushPage(CSM_CPU_STATE *Cpu, CSM_U64 LinearAddr) {
+   }
+   CSM_BOOL NeedResetAll = CSM_FALSE;
+   HwMmuInvlpgRoot(S, S->KernL0, ShadowVa, &NeedResetAll);
+-  HwMmuInvlpgRoot(S, S->UserL0, ShadowVa, &NeedResetAll);
++  // Upper-half kernel VAs map to L0[0..255] (< 0xFFFF800000000000) and never exist in UserL0!
++  if (ShadowVa >= 0xFFFF800000000000ULL) {
++    HwMmuInvlpgRoot(S, S->UserL0, ShadowVa, &NeedResetAll);
++  }
+   if (NeedResetAll) {
+     HwMmuResetAll(S);
+   }
+@@ -1567,9 +1782,10 @@ void CsmHwMmuOnMarkCodePage(CSM_CPU_STATE *Cpu, CSM_U64 PhysPage) {
+   CSM_HWMMU_STATE *S = (CSM_HWMMU_STATE *)Cpu->HwMmu;
+   if (!S->Active) return;
+ 
+-  if (S->GlobalWrittenAny && TestBloom(S->GlobalWrittenBloom, PhysPage)) {
+-    HwMmuResetAll(S);
+-  } else if (S->LocalWrittenAny && TestBloom(S->LocalWrittenBloom, PhysPage)) {
++  if (HwMmuRevokeGlobalCodePage(S, PhysPage)) {
++    return;
++  }
++  if (S->LocalWrittenAny && TestLocalBloom(S, PhysPage)) {
+     HwMmuResetLocal(S);
+   }
+ #endif
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index ea1512f..1933325 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -468,9 +468,13 @@ static void JitMarkCodePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
+     CSM_U64 PageBase = PhysPage & ~0xFFFULL;
+     // Notify peer vCPUs to drop cached TlbWrite / writable HWMMU entries so SMC traps on any core
+     if (M->NumVcpus > 1u) {
++      while (__atomic_exchange_n(&M->SmcRingLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++        __asm__ volatile ("yield");
++      }
+       CSM_U32 Seq = __atomic_load_n(&M->CodePageMarkGen, __ATOMIC_RELAXED);
+-      __atomic_store_n(&M->SmcCodeMarkRing[Seq & 63u], PageBase, __ATOMIC_RELAXED);
+-      __atomic_fetch_add(&M->CodePageMarkGen, 1u, __ATOMIC_RELEASE);
++      __atomic_store_n(&M->SmcCodeMarkRing[Seq & 255u], PageBase, __ATOMIC_RELAXED);
++      __atomic_store_n(&M->CodePageMarkGen, Seq + 1u, __ATOMIC_RELEASE);
++      __atomic_store_n(&M->SmcRingLock, 0u, __ATOMIC_RELEASE);
+     }
+     // Invalidate current vCPU's TlbWrite & writable HWMMU entries aliasing this physical page
+     CSM_CPU_STATE *Cpu = CsmCurCpu(M);
+diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
+index 6eb4a0e..a760d5f 100644
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -837,7 +837,8 @@ typedef struct CSM_MACHINE {
+   CSM_U32           DevLockDepth;
+   volatile CSM_U32  SmcGlobalGen;    // Bumped on cross-vCPU SMC page invalidation
+   volatile CSM_U32  CodePageMarkGen; // Bumped when any vCPU marks a new code page
+-  CSM_U64           SmcCodeMarkRing[64]; // Recently marked code PhysPages for peer SMP HWMMU sync
++  volatile CSM_U32  SmcRingLock;     // Serializes concurrent SmcCodeMarkRing writers on SMP
++  CSM_U64           SmcCodeMarkRing[256]; // Recently marked code PhysPages for peer SMP HWMMU sync
+   volatile CSM_U32  BspPendingNmi;   // Pending NMI targeted at BSP
+ 
+   // Bare-Metal EL1 Hardware MMU shared state (saved original UEFI EL1 regs for APs & teardown)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -46,7 +46,7 @@ void brick_config_init(brick_config_t *cfg) {
         return;
     }
     memset(cfg, 0, sizeof(*cfg));
-    cfg->ram_mb            = 4096ULL;
+    cfg->ram_mb            = 8192ULL;
     cfg->num_vcpus         = 2u;
     cfg->boot_mode         = BRICK_VM_BOOT_AUTO;
     cfg->boot_order        = BRICK_BOOT_ORDER_AUTO;
@@ -316,6 +316,9 @@ static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
     hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5);
 
     atomic_fetch_add_explicit(&vm->hvc_count, 1ULL, memory_order_relaxed);
+    if (op < 24ULL) {
+        atomic_fetch_add_explicit(&vm->hvc_op_counts[op], 1ULL, memory_order_relaxed);
+    }
     uint64_t ret0 = 0ULL;
     uint64_t ret1 = 0ULL;
 
@@ -724,6 +727,10 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     sh->disable_pxe       = (cfg->net_mode == BRICK_NET_NONE) ? 1u : 0u;
     sh->disable_usb       = 0u;
     sh->disable_ide       = disable_ide ? 1u : 0u;
+    sh->disk_size[0]      = brick_disk_size(&vm->disks[0]);
+    sh->disk_size[1]      = brick_disk_size(&vm->disks[1]);
+    sh->net_link_up       = brick_net_link_up(vm->net) ? 1u : 0u;
+    brick_net_get_mac(vm->net, sh->net_mac);
     brick_input_bind_shared(&vm->input, &sh->input_pending, &sh->serial_rx_pending);
     if (vm->net) {
         brick_net_bind_vm(vm->net, vm, &sh->net_rx_pending);
@@ -811,6 +818,10 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
     }
 
 done:
+    if (exit_reason == BRICK_VM_EXIT_NONE &&
+        atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
+        exit_reason = BRICK_VM_EXIT_USER_ESC;
+    }
     /* Signal and join any active AP threads before tearing down BSP */
     atomic_store_explicit(&vm->stop_requested, true, memory_order_release);
     hv_vcpu_t ap_list[BRICK_MAX_VCPUS];
@@ -839,6 +850,25 @@ done:
     if (stats_out) {
         brick_vm_get_live_stats(vm, stats_out);
         stats_out->exit_reason = exit_reason;
+    }
+
+    if (vm->cfg.verbose_log) {
+        static const char *const kHvcNames[24] = {
+            "0x00", "EXIT", "PANIC", "LOG", "SER_OUT", "SER_IN",
+            "CLOCK", "DSK_SZ", "DSK_RD", "DSK_WR", "FB", "INPUT",
+            "AUDIO", "NET_TX", "NET_RX", "NET_INF", "VCPU_ST", "VCPU_SP",
+            "YIELD", "0x13", "0x14", "0x15", "0x16", "0x17"
+        };
+        pthread_mutex_lock(&vm->io_lock);
+        fprintf(stderr, "[brick] HVC breakdown:");
+        for (uint32_t i = 0u; i < 24u; i++) {
+            uint64_t c = atomic_load_explicit(&vm->hvc_op_counts[i], memory_order_relaxed);
+            if (c != 0ULL) {
+                fprintf(stderr, " %s=%llu", kHvcNames[i], (unsigned long long)c);
+            }
+        }
+        fprintf(stderr, "\n");
+        pthread_mutex_unlock(&vm->io_lock);
     }
 
     atomic_store_explicit(&vm->vcpu_active[0], false, memory_order_release);

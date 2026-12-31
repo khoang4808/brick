@@ -159,8 +159,8 @@ test: all test-isos
 	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-legacy-csm.iso --ram 256 --cpus 1 --boot bios --fb-ppm $(BUILD_DIR)/legacy.ppm -v
 	@echo "=== Running E2E UEFI x64 ISO (2 vCPUs SMP, headless) ==="
 	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 256 --cpus 2 --boot uefi --fb-ppm $(BUILD_DIR)/uefi.ppm -v
-	@echo "=== Running E2E UEFI x64 ISO (4 GiB RAM, 4 vCPUs SMP, 4 KiB IPA granule, --no-audio) ==="
-	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 4096 --cpus 4 --boot uefi --no-audio -v
+	@echo "=== Running E2E UEFI x64 ISO (8 GiB RAM, 4 vCPUs SMP, 4 KiB IPA granule, --no-audio) ==="
+	$(BUILD_DIR)/brick --headless --iso $(BUILD_DIR)/isos/e2e-uefi-x64.iso --ram 8192 --cpus 4 --boot uefi --no-audio -v
 
 clean:
 	rm -rf $(BUILD_DIR)
