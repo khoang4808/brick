@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -213,14 +214,18 @@ static void dump_vcpu_crash(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu, co
     pthread_mutex_unlock(&vm->io_lock);
 }
 
-void brick_vm_wake_yield(brick_vm_t *vm) {
-    if (!vm) {
+void brick_vm_wake_vcpu(brick_vm_t *vm, uint32_t vcpu_id) {
+    if (!vm || vcpu_id >= BRICK_MAX_VCPUS) {
         return;
     }
-    pthread_mutex_lock(&vm->yield_lock);
-    vm->yield_seq++;
-    pthread_cond_broadcast(&vm->yield_cv);
-    pthread_mutex_unlock(&vm->yield_lock);
+    pthread_mutex_lock(&vm->yield_lock[vcpu_id]);
+    vm->yield_wake_pending[vcpu_id] = true;
+    pthread_cond_signal(&vm->yield_cv[vcpu_id]);
+    pthread_mutex_unlock(&vm->yield_lock[vcpu_id]);
+}
+
+void brick_vm_wake_yield(brick_vm_t *vm) {
+    brick_vm_wake_vcpu(vm, 0u);
 }
 
 static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
@@ -229,6 +234,9 @@ static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
 static void *ap_vcpu_thread_main(void *arg) {
     brick_ap_start_t info = *(brick_ap_start_t *)arg;
     free(arg);
+
+    /* Pin AP vCPU threads onto Apple Silicon Performance cores */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
     brick_vm_t *vm      = info.vm;
     uint32_t    vcpu_id = info.vcpu_id;
@@ -519,22 +527,33 @@ static bool handle_hvc(brick_vm_t *vm, uint32_t vcpu_id, hv_vcpu_t vcpu,
         }
 
         case BRICK_HVC_YIELD:
-            if (a1 > 0ULL && a1 <= 50000ULL &&
+            if (vcpu_id < BRICK_MAX_VCPUS && a1 > 0ULL && a1 <= 50000ULL &&
                 !atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
-                pthread_mutex_lock(&vm->yield_lock);
-                bool has_pending_io =
-                    (vm->shared &&
-                     (__atomic_load_n(&vm->shared->input_pending, __ATOMIC_ACQUIRE) != 0u ||
-                      __atomic_load_n(&vm->shared->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u ||
-                      __atomic_load_n(&vm->shared->net_rx_pending, __ATOMIC_ACQUIRE) != 0u));
-                if (!has_pending_io &&
+                pthread_mutex_lock(&vm->yield_lock[vcpu_id]);
+                bool skip_sleep = vm->yield_wake_pending[vcpu_id];
+                vm->yield_wake_pending[vcpu_id] = false;
+                if (!skip_sleep && vcpu_id == 0u && vm->shared &&
+                    (__atomic_load_n(&vm->shared->input_pending, __ATOMIC_ACQUIRE) != 0u ||
+                     __atomic_load_n(&vm->shared->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u ||
+                     __atomic_load_n(&vm->shared->net_rx_pending, __ATOMIC_ACQUIRE) != 0u)) {
+                    skip_sleep = true;
+                }
+                if (!skip_sleep &&
                     !atomic_load_explicit(&vm->stop_requested, memory_order_acquire)) {
                     struct timespec rel;
                     rel.tv_sec  = (time_t)(a1 / 1000000ULL);
                     rel.tv_nsec = (long)((a1 % 1000000ULL) * 1000ULL);
-                    pthread_cond_timedwait_relative_np(&vm->yield_cv, &vm->yield_lock, &rel);
+                    pthread_cond_timedwait_relative_np(&vm->yield_cv[vcpu_id],
+                                                       &vm->yield_lock[vcpu_id], &rel);
+                    vm->yield_wake_pending[vcpu_id] = false;
                 }
-                pthread_mutex_unlock(&vm->yield_lock);
+                pthread_mutex_unlock(&vm->yield_lock[vcpu_id]);
+            }
+            break;
+
+        case BRICK_HVC_VCPU_WAKE:
+            if (a1 < BRICK_MAX_VCPUS) {
+                brick_vm_wake_vcpu(vm, (uint32_t)a1);
             }
             break;
 
@@ -567,8 +586,10 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     vm->disks[0].fd = -1;
     vm->disks[1].fd = -1;
     pthread_mutex_init(&vm->io_lock, NULL);
-    pthread_mutex_init(&vm->yield_lock, NULL);
-    pthread_cond_init(&vm->yield_cv, NULL);
+    for (uint32_t v = 0u; v < BRICK_MAX_VCPUS; v++) {
+        pthread_mutex_init(&vm->yield_lock[v], NULL);
+        pthread_cond_init(&vm->yield_cv[v], NULL);
+    }
     brick_input_init(&vm->input);
 
     if (cfg->fb_ppm_path && cfg->fb_ppm_path[0] != '\0') {
@@ -654,15 +675,17 @@ brick_vm_t *brick_vm_create(const brick_config_t *cfg, char *err_buf, size_t err
     }
     vm->vm_created = true;
 
-    /* Allocate and map all 2 MiB-aligned guest IPA regions */
+    /* Allocate and map all 2 MiB-aligned guest IPA regions (size HWMMU & JIT to active vCPUs) */
+    uint64_t hwmmu_map_size = BRICK_IPA_HWMMU_STRIDE * (uint64_t)req_cpus;
+    uint64_t jit_map_size   = BRICK_IPA_JIT_BSP_SIZE + BRICK_IPA_JIT_AP_SIZE * (uint64_t)(req_cpus - 1u);
     void *shared_hva = NULL;
     void *guest_hva  = NULL;
     if (!brick_mem_add_region(vm, BRICK_IPA_GUEST_BASE,   BRICK_IPA_GUEST_SIZE,   &guest_hva,  err_buf, err_cap) ||
         !brick_mem_add_region(vm, BRICK_IPA_SHARED_BASE,  BRICK_IPA_SHARED_SIZE,  &shared_hva, err_buf, err_cap) ||
         !brick_mem_add_region(vm, BRICK_IPA_VRAM_BASE,    BRICK_IPA_VRAM_SIZE,    NULL,        err_buf, err_cap) ||
         !brick_mem_add_region(vm, BRICK_IPA_SCRATCH_BASE, BRICK_IPA_SCRATCH_SIZE, NULL,        err_buf, err_cap) ||
-        !brick_mem_add_region(vm, BRICK_IPA_HWMMU_BASE,   BRICK_IPA_HWMMU_SIZE,   NULL,        err_buf, err_cap) ||
-        !brick_mem_add_region(vm, BRICK_IPA_JIT_BASE,     BRICK_IPA_JIT_SIZE,     NULL,        err_buf, err_cap) ||
+        !brick_mem_add_region(vm, BRICK_IPA_HWMMU_BASE,   hwmmu_map_size,         NULL,        err_buf, err_cap) ||
+        !brick_mem_add_region(vm, BRICK_IPA_JIT_BASE,     jit_map_size,           NULL,        err_buf, err_cap) ||
         !brick_mem_add_region(vm, BRICK_IPA_RAM_BASE,     vm->ram_size,           NULL,        err_buf, err_cap)) {
         brick_vm_destroy(vm);
         return NULL;
@@ -745,6 +768,9 @@ brick_exit_reason_t brick_vm_run(brick_vm_t *vm, brick_stats_t *stats_out) {
         return BRICK_VM_EXIT_HOST_ERROR;
     }
 
+    /* Pin BSP vCPU thread onto an Apple Silicon Performance core */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
     vm->run_start_sec = now_monotonic_sec();
     brick_exit_reason_t exit_reason = BRICK_VM_EXIT_NONE;
 
@@ -824,6 +850,9 @@ done:
     }
     /* Signal and join any active AP threads before tearing down BSP */
     atomic_store_explicit(&vm->stop_requested, true, memory_order_release);
+    for (uint32_t v = 0u; v < BRICK_MAX_VCPUS; v++) {
+        brick_vm_wake_vcpu(vm, v);
+    }
     hv_vcpu_t ap_list[BRICK_MAX_VCPUS];
     uint32_t ap_cnt = 0u;
     for (uint32_t v = 1u; v < BRICK_MAX_VCPUS; v++) {
@@ -857,7 +886,7 @@ done:
             "0x00", "EXIT", "PANIC", "LOG", "SER_OUT", "SER_IN",
             "CLOCK", "DSK_SZ", "DSK_RD", "DSK_WR", "FB", "INPUT",
             "AUDIO", "NET_TX", "NET_RX", "NET_INF", "VCPU_ST", "VCPU_SP",
-            "YIELD", "0x13", "0x14", "0x15", "0x16", "0x17"
+            "YIELD", "VCPU_WK", "0x14", "0x15", "0x16", "0x17"
         };
         pthread_mutex_lock(&vm->io_lock);
         fprintf(stderr, "[brick] HVC breakdown:");
@@ -881,7 +910,9 @@ void brick_vm_stop(brick_vm_t *vm) {
         return;
     }
     atomic_store_explicit(&vm->stop_requested, true, memory_order_release);
-    brick_vm_wake_yield(vm);
+    for (uint32_t v = 0u; v < BRICK_MAX_VCPUS; v++) {
+        brick_vm_wake_vcpu(vm, v);
+    }
     if (atomic_load_explicit(&vm->running, memory_order_acquire)) {
         hv_vcpu_t list[BRICK_MAX_VCPUS];
         uint32_t cnt = 0u;
@@ -915,8 +946,10 @@ void brick_vm_destroy(brick_vm_t *vm) {
     brick_disk_close(&vm->disks[0]);
     brick_disk_close(&vm->disks[1]);
     brick_input_destroy(&vm->input);
-    pthread_cond_destroy(&vm->yield_cv);
-    pthread_mutex_destroy(&vm->yield_lock);
+    for (uint32_t v = 0u; v < BRICK_MAX_VCPUS; v++) {
+        pthread_cond_destroy(&vm->yield_cv[v]);
+        pthread_mutex_destroy(&vm->yield_lock[v]);
+    }
     pthread_mutex_destroy(&vm->io_lock);
     free(vm->last_fb);
     free(vm);

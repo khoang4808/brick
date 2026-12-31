@@ -9,8 +9,8 @@
  */
 
 #define BRICK_IPA_GUEST_BASE    0x100000000
-#define BRICK_IPA_GUEST_SIZE    0x010000000
-#define BRICK_IPA_SHARED_BASE   0x110000000
+#define BRICK_IPA_GUEST_SIZE    0x020000000
+#define BRICK_IPA_SHARED_BASE   0x120000000
 #define BRICK_VCPU_STACK_SHIFT  18          /* 256 KiB per vCPU */
 
 /* Offsets in brick_shared_t */
@@ -44,8 +44,8 @@ _start:
     msr     vbar_el1, x1
 
     /* Load host-prepared MAIR_EL1 and TTBR0_EL1 root from brick_shared_t */
-    movz    x20, #0x1000, lsl #16
-    movk    x20, #0x0001, lsl #32       /* x20 = 0x1_1000_0000 (BRICK_IPA_SHARED_BASE) */
+    movz    x20, #0x2000, lsl #16
+    movk    x20, #0x0001, lsl #32       /* x20 = 0x1_2000_0000 (BRICK_IPA_SHARED_BASE) */
     ldr     x1, [x20, #SH_OFF_MAIR_EL1]
     msr     mair_el1, x1
     ldr     x1, [x20, #SH_OFF_TTBR0_ROOT_PA]
@@ -103,8 +103,8 @@ _start:
     isb
 
     /* Set per-vCPU stack top: (BRICK_IPA_GUEST_BASE + BRICK_IPA_GUEST_SIZE) - (vcpu_id << 18) */
-    movz    x1, #0x1000, lsl #16
-    movk    x1, #0x0001, lsl #32        /* 0x1_1000_0000 */
+    movz    x1, #0x2000, lsl #16
+    movk    x1, #0x0001, lsl #32        /* 0x1_2000_0000 */
     sub     x1, x1, x19, lsl #BRICK_VCPU_STACK_SHIFT
     mov     sp, x1
 

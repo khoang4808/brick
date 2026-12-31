@@ -1,0 +1,389 @@
+From 02eb2ac96107e992fd16029b3fae1416018ee109 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Thu, 31 Dec 2026 14:24:23 +0700
+Subject: [PATCH] AuroraCsm: scale SMP to 8 vCPUs, fix CPUID 0x01/0x0B
+ topology, hybrid halt-poll, and reduce DevLock contention
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmCore.c    | 52 ++++++++++++++++++++++++++++++++++--
+ AuroraCsmDevices.c | 66 ++++++++++++++++++++++++++++++++++++----------
+ AuroraCsmHwMmu.c   |  2 +-
+ AuroraCsmJitA64.c  |  2 +-
+ AuroraCsmMachine.h | 11 +++++---
+ AuroraCsmMmu.c     |  7 ++---
+ AuroraCsmStorage.c | 10 +++++--
+ 7 files changed, 124 insertions(+), 26 deletions(-)
+
+diff --git a/AuroraCsmCore.c b/AuroraCsmCore.c
+index a40ed08..3bd8006 100644
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -613,7 +613,7 @@ CsmMachineRun(CSM_MACHINE *M)
+       break;
+     }
+ 
+-    CSM_U32 Budget = (M->NumVcpus > 1u) ? 16384u : kBurstInsns;
++    CSM_U32 Budget = (M->NumVcpus > 1u) ? 32768u : kBurstInsns;
+     if (M->MaxSteps > 0ULL) {
+       CSM_U64 Rem = M->MaxSteps - M->Cpu.InsnCount;
+       if (Rem < (CSM_U64)Budget) {
+@@ -688,6 +688,11 @@ CsmMachineRun(CSM_MACHINE *M)
+   CsmVgaPresentIfDirty(M);
+   __atomic_store_n(&M->Running, CSM_FALSE, __ATOMIC_RELEASE);
+   CsmWakeEvent();
++  if (M->Host.WakeVcpu) {
++    for (CSM_U32 v = 1u; v < M->NumVcpus; v++) {
++      M->Host.WakeVcpu(M->Host.Ctx, v);
++    }
++  }
+   return M->ExitReason;
+ }
+ 
+@@ -788,11 +793,20 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+ 
+   __atomic_store_n(&Ap->HostOnline, 1u, __ATOMIC_RELEASE);
+ 
+-  static const CSM_U32 kApBurstInsns = 16384u;
++  static const CSM_U32 kApBurstInsns = 32768u;
+ 
+   while (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE)) {
+     CSM_U32 St = __atomic_load_n(&Ap->State, __ATOMIC_ACQUIRE);
+     if (St != CSM_AP_RUNNING) {
++      if (M->Host.ApIdle && M->MaxSteps == 0ULL) {
++        __atomic_store_n(&Ap->HostSleeping, 1u, __ATOMIC_SEQ_CST);
++        if (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE) &&
++            __atomic_load_n(&Ap->State, __ATOMIC_ACQUIRE) != CSM_AP_RUNNING) {
++          M->Host.ApIdle(M->Host.Ctx, VcpuId, 2000ULL);
++        }
++        __atomic_store_n(&Ap->HostSleeping, 0u, __ATOMIC_RELEASE);
++        continue;
++      }
+ #if defined(__aarch64__) || defined(_M_ARM64)
+       // Use yield (never WFE) so platforms with HCR_EL2.TWE=1 never trap while parked
+       for (volatile CSM_U32 y = 0; y < 512u; y++) {
+@@ -806,14 +820,19 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+     CSM_U8 Vec = (CSM_U8)__atomic_load_n(&Ap->SipiVector, __ATOMIC_ACQUIRE);
+     CoreInitApForSipi(M, Ap, Vec);
+     CSM_CPU_STATE *Cpu = &Ap->Cpu;
++    CSM_U64 HaltStartNs = 0ULL;
+ 
+     while (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&Ap->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING) {
+       if (Cpu->Halted) {
+         CSM_U64 NowNs = CoreNowNs(M);
++        if (HaltStartNs == 0ULL) {
++          HaltStartNs = NowNs;
++        }
+         CsmLapicTickVcpu(M, VcpuId, NowNs);
+         if (__atomic_exchange_n(&Ap->PendingNmi, 0u, __ATOMIC_ACQ_REL) != 0u) {
+           Cpu->Halted = 0u;
++          HaltStartNs = 0ULL;
+           CsmDeliverExternalInterrupt(M, 2u);
+           continue;
+         }
+@@ -821,10 +840,38 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+           CSM_S32 IrqVec = CsmInterruptPollVcpu(M, VcpuId);
+           if (IrqVec >= 0) {
+             Cpu->Halted = 0u;
++            HaltStartNs = 0ULL;
+             CsmDeliverExternalInterrupt(M, (CSM_U8)IrqVec);
+             continue;
+           }
+         }
++        // Hybrid spin-then-sleep (KVM halt_poll style): spin 200 us for <200ns IPI latency,
++        // then park cleanly in interruptible host sleep so active P-cores get full thermal/turbo headroom!
++        if (M->Host.ApIdle && M->MaxSteps == 0ULL && (NowNs - HaltStartNs) >= 200000ULL) {
++          CSM_U64 SleepNs = 500000ULL;
++          if (Ap->Lapic.TimerInit != 0u && Ap->Lapic.TimerPeriodNs != 0ULL) {
++            CSM_U64 Dl = Ap->Lapic.TimerStartNs + Ap->Lapic.TimerPeriodNs;
++            if (Dl <= NowNs) {
++              SleepNs = 0ULL;
++            } else if ((Dl - NowNs) < SleepNs) {
++              SleepNs = Dl - NowNs;
++            }
++          }
++          if (SleepNs >= 50000ULL) {
++            __atomic_store_n(&Ap->HostSleeping, 1u, __ATOMIC_SEQ_CST);
++            CSM_BOOL CanSleep =
++                __atomic_load_n(&M->Running, __ATOMIC_ACQUIRE) &&
++                __atomic_load_n(&Ap->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
++                __atomic_load_n(&Ap->PendingNmi, __ATOMIC_ACQUIRE) == 0u &&
++                __atomic_load_n(&Cpu->LapicIrrMaxVec, __ATOMIC_ACQUIRE) == 0u &&
++                __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE) == 0u;
++            if (CanSleep) {
++              M->Host.ApIdle(M->Host.Ctx, VcpuId, SleepNs / 1000ULL);
++            }
++            __atomic_store_n(&Ap->HostSleeping, 0u, __ATOMIC_RELEASE);
++            continue;
++          }
++        }
+ #if defined(__aarch64__) || defined(_M_ARM64)
+ #ifndef AURORA_CSM_HOST
+         for (volatile CSM_U32 y = 0; y < 128u; y++) __asm__ volatile ("yield");
+@@ -834,6 +881,7 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+ #endif
+         continue;
+       }
++      HaltStartNs = 0ULL;
+ 
+       if (M->JitEnabled && Ap->Jit) {
+         CsmJitRunBurst(M, kApBurstInsns);
+diff --git a/AuroraCsmDevices.c b/AuroraCsmDevices.c
+index e6d2aee..5cd0dae 100644
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -566,22 +566,36 @@ LapicHighestBit256 (
+   const CSM_U32  Bits[8]
+   )
+ {
+-  CSM_S32  W;
+-  CSM_S32  B;
+-
+-  for (W = 7; W >= 0; W--) {
++  for (CSM_S32 W = 7; W >= 0; W--) {
+     CSM_U32 Word = __atomic_load_n (&Bits[W], __ATOMIC_ACQUIRE);
+-    if (Word != 0) {
+-      for (B = 31; B >= 0; B--) {
+-        if (Word & (1u << (CSM_U32)B)) {
+-          return W * 32 + B;
+-        }
+-      }
++    if (Word != 0u) {
++      return W * 32 + (31 - __builtin_clz (Word));
+     }
+   }
+   return -1;
+ }
+ 
++static inline void
++LapicWakeHostVcpu (
++  CSM_MACHINE  *M,
++  CSM_U32      VcpuId
++  )
++{
++  if (!M || !M->Host.WakeVcpu) {
++    return;
++  }
++  if (VcpuId == 0u) {
++    if (__atomic_load_n (&M->BspHostSleeping, __ATOMIC_ACQUIRE) != 0u) {
++      M->Host.WakeVcpu (M->Host.Ctx, 0u);
++    }
++  } else {
++    CSM_AP_VCPU *Ap = CsmGetApVcpu (M, VcpuId);
++    if (Ap && __atomic_load_n (&Ap->HostSleeping, __ATOMIC_ACQUIRE) != 0u) {
++      M->Host.WakeVcpu (M->Host.Ctx, VcpuId);
++    }
++  }
++}
++
+ static inline void
+ LapicSyncIrrMaxVcpu (
+   CSM_MACHINE  *M,
+@@ -620,6 +634,7 @@ LapicSetIrrVcpu (
+   LapicSyncIrrMaxVcpu (M, VcpuId);
+   __atomic_store_n (&CsmVcpuCpu (M, VcpuId)->IrqCheckPending, 1u, __ATOMIC_RELEASE);
+   CsmWakeEvent ();
++  LapicWakeHostVcpu (M, VcpuId);
+ }
+ 
+ static CSM_U32
+@@ -900,11 +915,13 @@ CsmLapicWrite (
+             }
+           }
+           CsmWakeEvent ();
++          LapicWakeHostVcpu (M, TId);
+         } else if (DelivMode == 5u && LevelAsrt && TId > 0u) {
+           CSM_AP_VCPU *Ap = CsmGetApVcpu (M, TId);
+           if (Ap) {
+             __atomic_store_n (&Ap->State, CSM_AP_WAIT_SIPI, __ATOMIC_RELEASE);
+             CsmWakeEvent ();
++            LapicWakeHostVcpu (M, TId);
+           }
+         } else if (DelivMode == 6u && TId > 0u) {
+           CSM_AP_VCPU *Ap = CsmGetApVcpu (M, TId);
+@@ -912,6 +929,7 @@ CsmLapicWrite (
+             __atomic_store_n (&Ap->SipiVector, (CSM_U32)Vec, __ATOMIC_RELEASE);
+             __atomic_store_n (&Ap->State, CSM_AP_RUNNING, __ATOMIC_RELEASE);
+             CsmWakeEvent ();
++            LapicWakeHostVcpu (M, TId);
+           }
+         }
+       }
+@@ -4467,13 +4485,33 @@ CsmDevicesTick (
+     return;
+   }
+ 
++  // BSP LAPIC timer is private to vCPU0 — tick lock-free on every burst!
++  CsmLapicTickVcpu (M, 0u, NowNs);
++
++  // On SMP, throttle full CsmDevLock device polling to 250 us (4 kHz) unless an AHCI
++  // deferred completion is pending, cutting BSP DevLock contention ~10x across 6+ vCPUs!
++  if (M->NumVcpus > 1u &&
++      NowNs >= M->LastFullDevTickNs &&
++      (NowNs - M->LastFullDevTickNs) < 250000ULL) {
++    CSM_BOOL AhciPending = CSM_FALSE;
++    for (CSM_U32 p = 0u; p < CSM_AHCI_PORTS; p++) {
++      if (__atomic_load_n (&M->Ahci.Ports[p].PendingCi, __ATOMIC_ACQUIRE) != 0u) {
++        AhciPending = CSM_TRUE;
++        break;
++      }
++    }
++    if (!AhciPending) {
++      return;
++    }
++  }
++
+   CsmDevLock (M);
+-  DeltaNs          = (NowNs >= M->LastDevTickNs) ? (NowNs - M->LastDevTickNs) : 0ULL;
+-  M->LastDevTickNs = NowNs;
+-  sSimNowNs        = NowNs;
++  DeltaNs              = (NowNs >= M->LastDevTickNs) ? (NowNs - M->LastDevTickNs) : 0ULL;
++  M->LastDevTickNs     = NowNs;
++  M->LastFullDevTickNs = NowNs;
++  sSimNowNs            = NowNs;
+   PitTick (M, NowNs);
+   HpetTick (M, NowNs);
+-  CsmLapicTickVcpu (M, 0u, NowNs);
+   RtcTick (M, NowNs);
+   UartTick (M);
+   CsmAhciTick (M, NowNs);
+diff --git a/AuroraCsmHwMmu.c b/AuroraCsmHwMmu.c
+index f59374d..3842efa 100644
+--- a/AuroraCsmHwMmu.c
++++ b/AuroraCsmHwMmu.c
+@@ -141,7 +141,7 @@ typedef struct CSM_HWMMU_STATE {
+   CSM_U64      StatInvlpg;
+ } CSM_HWMMU_STATE;
+ 
+-static CSM_HWMMU_STATE gHwMmuState[CSM_MAX_VCPUS];
++static CSM_HWMMU_STATE gHwMmuState[CSM_MAX_VCPUS] __attribute__((section(".noinit")));
+ 
+ static volatile struct {
+   CSM_U32  Valid;
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index aee4c54..7d93ab8 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -380,7 +380,7 @@ _Static_assert(CSM_OFFSETOF(CSM_JIT_CTX, FastMap) == 128u, "FastMap must be at o
+ #endif
+ 
+ #if CSM_JIT_AARCH64 && !defined(AURORA_CSM_HOST)
+-static CSM_JIT_CTX gStaticJitCtx[CSM_MAX_VCPUS];
++static CSM_JIT_CTX gStaticJitCtx[CSM_MAX_VCPUS] __attribute__((section(".noinit")));
+ static CSM_BOOL    gStaticJitInUse[CSM_MAX_VCPUS];
+ #endif
+ 
+diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
+index a760d5f..b42c44f 100644
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -347,6 +347,8 @@ typedef struct {
+ #define CSM_DRIVE_CDROM  0u   // Boot ISO (ATAPI CD-ROM / El Torito)
+ #define CSM_DRIVE_HDD    1u   // Optional virtual SATA/IDE disk
+ 
++#define CSM_MAX_VCPUS 8u
++
+ typedef struct {
+   void     *Ctx;
+   CSM_U64  (*GetDiskSize)(void *Ctx, CSM_U32 DriveId);
+@@ -367,10 +369,12 @@ typedef struct {
+   void     (*FlushICache)(void *Addr, CSM_SIZE Bytes);
+   void     (*JitWriteProtect)(CSM_BOOL WriteEnable);
+   void     (*BspService)(void *Ctx);   // Optional BSP-only service hook (e.g. UEFI BlockIo proxy)
++  void     (*ApIdle)(void *Ctx, CSM_U32 VcpuId, CSM_U64 SleepUs); // Optional interruptible AP idle sleep
++  void     (*WakeVcpu)(void *Ctx, CSM_U32 VcpuId);                // Optional cross-vCPU wakeup on IPI/SIPI
+   CSM_U32  NumVcpus;   // 0 or 1 = UP; 2..CSM_MAX_VCPUS = SMP
+   // Optional pre-allocated 4 KiB-aligned EL1 Hardware MMU shadow paging pools (NULL on host SoftTLB)
+   void     *HwMmuVecPage;              // 1 x 4 KiB RWX shared EL1 exception vector page
+-  void     *HwMmuArena[4];             // Per-vCPU Normal WBWA shadow PT + ExTable arenas
++  void     *HwMmuArena[CSM_MAX_VCPUS]; // Per-vCPU Normal WBWA shadow PT + ExTable arenas
+   CSM_SIZE HwMmuArenaBytes;
+   // Optional post-boot peripherals & boot device priority (all zero-init safe!)
+   CSM_NET_HOST_OPS   Net;
+@@ -386,8 +390,6 @@ typedef struct {
+ #endif
+ } CSM_HOST_OPS;
+ 
+-#define CSM_MAX_VCPUS 4u
+-
+ typedef enum {
+   CSM_AP_OFF       = 0,
+   CSM_AP_WAIT_INIT = 1,
+@@ -840,6 +842,8 @@ typedef struct CSM_MACHINE {
+   volatile CSM_U32  SmcRingLock;     // Serializes concurrent SmcCodeMarkRing writers on SMP
+   CSM_U64           SmcCodeMarkRing[256]; // Recently marked code PhysPages for peer SMP HWMMU sync
+   volatile CSM_U32  BspPendingNmi;   // Pending NMI targeted at BSP
++  volatile CSM_U32  BspHostSleeping; // 1 while BSP is parked in interruptible host yield
++  CSM_U64           LastFullDevTickNs;
+ 
+   // Bare-Metal EL1 Hardware MMU shared state (saved original UEFI EL1 regs for APs & teardown)
+   CSM_BOOL          HwMmuEnabled;
+@@ -857,6 +861,7 @@ typedef struct CSM_ALIGNED(64) {
+   volatile CSM_U32 SipiVector;     // Pending SIPI vector (CS = Vec << 8, IP = 0)
+   volatile CSM_U32 PendingNmi;
+   volatile CSM_U32 HostOnline;     // 1 while host AP thread / PSCI core is active
++  volatile CSM_U32 HostSleeping;   // 1 while AP is parked in interruptible host idle sleep
+ } CSM_AP_VCPU;
+ 
+ static inline CSM_AP_VCPU *CsmGetApVcpu(CSM_MACHINE *M, CSM_U32 VcpuId) {
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index 6945c60..404e323 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -4239,10 +4239,11 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+ 
+     case 0x00000001u: {
+       CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
++      CSM_U32 MaxIds = (N > 4u) ? 8u : (N > 2u) ? 4u : (N > 1u) ? 2u : 1u;
+       CSM_LAPIC_STATE *Lapic = CsmCurLapic(M);
+       A = CSM_CPUID_SIGNATURE;
+-      // Initial APIC ID | Max N logical processors | CLFLUSH=64B (8*8) | Brand=0
+-      B = (Lapic->Id & 0xFF000000u) | ((N & 0xFFu) << 16) | (8u << 8);
++      // Initial APIC ID | Max addressable logical IDs (power of 2 >= N) | CLFLUSH=64B (8*8) | Brand=0
++      B = (Lapic->Id & 0xFF000000u) | ((MaxIds & 0xFFu) << 16) | (8u << 8);
+       // ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), POPCNT(23) -- x86-64-v2 (Win11 24H2!)
+       C = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
+       // EDX: FPU(0)..SSE2(26), plus HTT(28) when NumVcpus > 1 so OS reads EBX[23:16]!
+@@ -4309,7 +4310,7 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+         C = (1u << 8) | 0u;
+         D = ApicId;
+       } else if (SubLeaf == 1u) {
+-        A = (N > 2u) ? 2u : (N > 1u) ? 1u : 0u;
++        A = (N > 4u) ? 3u : (N > 2u) ? 2u : (N > 1u) ? 1u : 0u;
+         B = N;
+         C = (2u << 8) | 1u;
+         D = ApicId;
+diff --git a/AuroraCsmStorage.c b/AuroraCsmStorage.c
+index 977e130..3982896 100644
+--- a/AuroraCsmStorage.c
++++ b/AuroraCsmStorage.c
+@@ -1595,8 +1595,11 @@ CsmAhciWrite (
+       }
+       if (NewSt && P->Ci != 0) {
+         if (M->NumVcpus > 1u && M->Host.GetTicksNs != NULL) {
+-          P->PendingCi |= P->Ci;
+           P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
++          __atomic_store_n (&P->PendingCi, P->PendingCi | P->Ci, __ATOMIC_RELEASE);
++          if (M->Host.WakeVcpu && __atomic_load_n (&M->BspHostSleeping, __ATOMIC_ACQUIRE) != 0u) {
++            M->Host.WakeVcpu (M->Host.Ctx, 0u);
++          }
+         } else {
+           AhciProcessPortCommands (M, PortIdx);
+         }
+@@ -1643,8 +1646,11 @@ CsmAhciWrite (
+       if (M->NumVcpus > 1u && M->Host.GetTicksNs != NULL) {
+         // Defer completion ~40 us on SMP so StorPort finishes AhciHwStartIo before
+         // another vCPU takes the AHCI completion IRQ (prevents Win11 24H2 storport race).
+-        P->PendingCi |= Val;
+         P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
++        __atomic_store_n (&P->PendingCi, P->PendingCi | Val, __ATOMIC_RELEASE);
++        if (M->Host.WakeVcpu && __atomic_load_n (&M->BspHostSleeping, __ATOMIC_ACQUIRE) != 0u) {
++          M->Host.WakeVcpu (M->Host.Ctx, 0u);
++        }
+       } else {
+         AhciProcessPortCommands (M, PortIdx);
+       }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -124,3 +124,45 @@ and patched in lexical order using the patches in this directory, keeping
     - Adds lock-free fast paths in `AuroraCsmDevices.c` for ACPI `PM_TMR` (`0x0608..0x060B`) and
       running `HPET` main counter (`0x0F0`) reads so AP vCPUs never stall behind `CsmDevLock`
       during disk I/O.
+
+11. **`0011-smp-8-vcpus-topology-and-contention-tuning.patch`**
+    - Scales `CSM_MAX_VCPUS` from `4` to **`8`** across `AuroraCsmMachine.h` (`HwMmuArena[CSM_MAX_VCPUS]`),
+      fixes `CPUID 0x01:EBX[23:16]` (`MaxIds = next_pow2(N) = 8` for 5–8 vCPUs) and `CPUID 0x0B`
+      SubLeaf 1 `EAX` package shift (`3` bits for 5–8 vCPUs) in `AuroraCsmMmu.c`.
+    - Places `gStaticJitCtx[CSM_MAX_VCPUS]` and `gHwMmuState[CSM_MAX_VCPUS]` in `.noinit` on EL1
+      so unused vCPU slots cost 0 ms boot zeroing and 0 bytes physical RSS.
+    - Adds `ApIdle` and `WakeVcpu` hooks in `CSM_HOST_OPS` for KVM-style hybrid spin-then-sleep
+      idle on APs and BSP with instant IPI/NMI/INIT/SIPI and AHCI deferred-completion wakeups,
+      replaces the 32-iteration `LapicHighestBit256` bit scan with `31 - __builtin_clz`, widens
+      SMP JIT bursts from `16384` to `32768` insns, and runs BSP LAPIC timer ticks lock-free
+      while throttling full `CsmDevLock` device polling on SMP to 250 µs (4 kHz) unless AHCI
+      has pending work.
+
+12. **`0012-smp-exact-jit-smc-idle-and-hot-sse42.patch`**
+    - Replaces per-vCPU 8,192-slot `PageGen` (which suffered 256:1 physical-page modulo aliasing
+      at 8 GiB RAM) with a single shared exact 16 GiB `gSharedPageGen[4194304]` table in `.noinit`
+      plus monotonic per-vCPU `CompiledPageBmp` / `CompiledGlobalBmp` bitmaps and split
+      `LocalSmcGen` / `GlobalSmcGen` counters so SMC writes only notify vCPUs that actually
+      compiled from that page and user-space SMC never invalidates kernel `GlobalKeyGen` entries.
+    - Expands `SmcCodeMarkRing` from `256` to `4096` entries (eliminating ring-overflow HWMMU
+      global flushes on waking APs), switches `JitMarkCodePage` local `TlbWrite` invalidation to
+      `TlbWriteDirty` bitmap iteration, raises AP timer-clamped idle sleep cap to 10 ms (with
+      300 µs halt-poll spin and CAS `HostSleeping: 1 -> 2` wakeup deduplication), cutting idle
+      `YIELD`/`VCPU_WK` HVCs by ~35%.
+    - Adds JIT fast paths for top 6-vCPU Windows 11 fallbacks (verified 77,763/77,763 bit-exact
+      against the interpreter): all 4 SSE4.2 `PCMPISTRI` (`66 0F 3A 63`) aggregation modes
+      (`EqualAny`, signed/unsigned `Ranges`, `EqualEach`, `EqualOrdered` in 8/16-bit NEON),
+      SSSE3 `PMADDUBSW` (`66 0F 38 04`), and Ring-0 `RDMSR` (`0F 32`, covering `MPERF`/`APERF`/
+      `SPEC_CTRL`/`APIC_BASE`/`EFER`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`/`TSC_AUX`).
+
+13. **`0013-jit-pmtmr-surgical-cross-chains-and-split-exec-bloom.patch`**
+    - Replaces the single-hash 64K-bit `ExecVaBloom` with split 2-hash 128K-bit
+      `ExecUserBloom` / `ExecKernBloom` filters so data-page and user-space `INVLPG` instructions
+      no longer false-positive into bumping `TlbGlobalGen` and wiping kernel `GlobalCrossChains`.
+    - Tracks `DstPhysIdx` / `DstPhysIdx2` on every `CSM_JIT_CROSS_CHAIN` + a 1,024-entry
+      `SmcGlobalRing` so kernel SMC writes surgically unpatch only matching chains (`UnpGlb`
+      cut by ~66%).
+    - Adds a 7-instruction Ring-0 `IN EAX, DX` (`0xED`) JIT fast path for ACPI `PM_TMR` (`0x0608`)
+      using `CNTVCT_EL0` + precomputed 64-bit `UMULH` reciprocal, eliminating ~4.7M interpreter
+      fallbacks during Windows 11 boot and HAL timing loops (and adds centered runtime-stub
+      support for >128 MiB caches if ever configured).

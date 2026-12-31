@@ -21,6 +21,7 @@ typedef struct {
     uint64_t        cntfrq;
     uint64_t        last_stats_ns;
     uint64_t        last_audio_flush_ns;
+    uint64_t        bsp_halt_start_ns;
     CSM_BOOL        tso_active;
 
     /* Guest-side PCM batch buffer (~5.3 ms at 48 kHz stereo) to avoid per-tick HVC storms */
@@ -237,24 +238,25 @@ static void hyp_audio_flush(brick_guest_ctx_t *g, uint64_t now_ns) {
     g->last_audio_flush_ns = now_ns;
 }
 
-static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
-    if (!g_machine.Cpu.Halted || g_machine.MaxSteps != 0ULL || !g_machine.Running) {
-        return 0ULL;
+static CSM_BOOL hyp_bsp_can_sleep_now(brick_guest_ctx_t *g) {
+    if (!g_machine.Cpu.Halted || g_machine.MaxSteps != 0ULL ||
+        !__atomic_load_n(&g_machine.Running, __ATOMIC_ACQUIRE)) {
+        return CSM_FALSE;
     }
     /* Never sleep while spinning inside CsmDevLock */
     if (__atomic_load_n(&g_machine.DevLockOwner, __ATOMIC_RELAXED) != 0u) {
-        return 0ULL;
+        return CSM_FALSE;
     }
     /* Never sleep if BSP already has an NMI or deliverable IRQ waiting for CoreServiceInterrupts */
     if (__atomic_load_n(&g_machine.BspPendingNmi, __ATOMIC_ACQUIRE) != 0u) {
-        return 0ULL;
+        return CSM_FALSE;
     }
     if ((g_machine.Cpu.Rflags & X86_FLAG_IF) != 0ULL && g_machine.Cpu.InhibitIrq == 0u) {
         if (__atomic_load_n(&g_machine.Cpu.LapicIrrMaxVec, __ATOMIC_ACQUIRE) != 0u ||
             __atomic_load_n(&g_machine.Cpu.IrqCheckPending, __ATOMIC_ACQUIRE) != 0u ||
             (g_machine.Pic.Master.Irr & (CSM_U8)~g_machine.Pic.Master.Imr) != 0u ||
             (g_machine.Pic.Slave.Irr  & (CSM_U8)~g_machine.Pic.Slave.Imr)  != 0u) {
-            return 0ULL;
+            return CSM_FALSE;
         }
     }
     /* Never sleep if host input, serial RX, or network RX is waiting */
@@ -262,31 +264,38 @@ static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
         (__atomic_load_n(&g->sh->input_pending, __ATOMIC_ACQUIRE) != 0u ||
          __atomic_load_n(&g->sh->serial_rx_pending, __ATOMIC_ACQUIRE) != 0u ||
          __atomic_load_n(&g->sh->net_rx_pending, __ATOMIC_ACQUIRE) != 0u)) {
-        return 0ULL;
+        return CSM_FALSE;
     }
     /* Never sleep while an AHCI deferred completion (40 us) is pending */
     for (CSM_U32 p = 0u; p < CSM_AHCI_PORTS; p++) {
         if (__atomic_load_n(&g_machine.Ahci.Ports[p].PendingCi, __ATOMIC_ACQUIRE) != 0u) {
-            return 0ULL;
+            return CSM_FALSE;
         }
     }
-    /* Never sleep if any running AP vCPU is actively executing (keep IPI + device tick latency <1 us) */
-    for (CSM_U32 v = 1u; v < g_machine.NumVcpus; v++) {
-        CSM_AP_VCPU *ap = CsmGetApVcpu(&g_machine, v);
-        if (ap &&
-            __atomic_load_n(&ap->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
-            __atomic_load_n(&ap->Cpu.Halted, __ATOMIC_ACQUIRE) == 0u) {
-            return 0ULL;
-        }
+    return CSM_TRUE;
+}
+
+static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
+    if (!hyp_bsp_can_sleep_now(g)) {
+        return 0ULL;
+    }
+    /* Hybrid halt-poll: spin 300 us in EL1 for <200ns IPI latency before sleeping on host */
+    if (g->bsp_halt_start_ns == 0ULL || (now_ns - g->bsp_halt_start_ns) < 300000ULL) {
+        return 0ULL;
     }
     /* Never sleep past the 60 Hz display present deadline */
     static const uint64_t kFrameNs = 16666667ULL;
-    if (now_ns >= g_machine.LastPresentNs && (now_ns - g_machine.LastPresentNs) >= kFrameNs) {
-        return 0ULL;
+    uint64_t sleep_ns = 250000ULL; /* 250 us cap guarantees >=4 kHz device tick & snappy wake */
+    if (now_ns >= g_machine.LastPresentNs) {
+        uint64_t since_fb = now_ns - g_machine.LastPresentNs;
+        if (since_fb >= kFrameNs) {
+            return 0ULL;
+        }
+        uint64_t rem_fb = kFrameNs - since_fb;
+        if (rem_fb < sleep_ns) {
+            sleep_ns = rem_fb;
+        }
     }
-
-    /* All vCPUs are idle in HLT with no pending IRQs/IPIs/AHCI/input: clamp to earliest BSP timer */
-    uint64_t sleep_ns = 250000ULL; /* 250 us cap for snappy SMP wakeups */
     if (g_machine.Lapic.TimerInit != 0u && g_machine.Lapic.TimerPeriodNs != 0ULL) {
         uint64_t dl = g_machine.Lapic.TimerStartNs + g_machine.Lapic.TimerPeriodNs;
         if (dl <= now_ns) {
@@ -301,6 +310,21 @@ static uint64_t hyp_bsp_idle_sleep_us(brick_guest_ctx_t *g, uint64_t now_ns) {
         return 0ULL;
     }
     return sleep_ns / 1000ULL;
+}
+
+static void hyp_ap_idle(void *ctx, CSM_U32 vcpu_id, CSM_U64 sleep_us) {
+    (void)ctx;
+    (void)vcpu_id;
+    if (sleep_us > 0ULL) {
+        brick_hvc(BRICK_HVC_YIELD, sleep_us, 0, 0, 0, 0, NULL);
+    }
+}
+
+static void hyp_wake_vcpu(void *ctx, CSM_U32 vcpu_id) {
+    (void)ctx;
+    if (vcpu_id < BRICK_MAX_VCPUS) {
+        brick_hvc(BRICK_HVC_VCPU_WAKE, (uint64_t)vcpu_id, 0, 0, 0, 0, NULL);
+    }
 }
 
 static void hyp_bsp_service(void *ctx) {
@@ -326,10 +350,24 @@ static void hyp_bsp_service(void *ctx) {
         hyp_audio_flush(g, now_ns);
     }
 
+    if (!g_machine.Cpu.Halted) {
+        if (g) {
+            g->bsp_halt_start_ns = 0ULL;
+        }
+        return;
+    }
+    if (g && g->bsp_halt_start_ns == 0ULL) {
+        g->bsp_halt_start_ns = now_ns;
+    }
+
     uint64_t sleep_us = hyp_bsp_idle_sleep_us(g, now_ns);
     if (sleep_us > 0ULL) {
         hyp_audio_flush(g, now_ns);
-        brick_hvc(BRICK_HVC_YIELD, sleep_us, 0, 0, 0, 0, NULL);
+        __atomic_store_n(&g_machine.BspHostSleeping, 1u, __ATOMIC_SEQ_CST);
+        if (hyp_bsp_can_sleep_now(g)) {
+            brick_hvc(BRICK_HVC_YIELD, sleep_us, 0, 0, 0, 0, NULL);
+        }
+        __atomic_store_n(&g_machine.BspHostSleeping, 0u, __ATOMIC_RELEASE);
     }
 }
 
@@ -476,6 +514,8 @@ void brick_guest_main(uint64_t vcpu_id) {
     ops.FlushICache     = NULL;  /* Uses AuroraCsmJitA64 inline dc cvau + ic ivau */
     ops.JitWriteProtect = NULL;  /* Guest EL1 TTBR0 is identity-mapped RWX */
     ops.BspService      = hyp_bsp_service;
+    ops.ApIdle          = hyp_ap_idle;
+    ops.WakeVcpu        = hyp_wake_vcpu;
     ops.NumVcpus        = (sh->num_vcpus >= 1u && sh->num_vcpus <= BRICK_MAX_VCPUS)
                             ? sh->num_vcpus : 1u;
     ops.BootDeviceOrder = (CSM_U8)sh->boot_device_order;

@@ -60,9 +60,9 @@ struct brick_vm {
     pthread_t          ap_threads[BRICK_MAX_VCPUS];
     bool               ap_spawned[BRICK_MAX_VCPUS];
     pthread_mutex_t    io_lock;
-    pthread_mutex_t    yield_lock;
-    pthread_cond_t     yield_cv;
-    uint64_t           yield_seq;
+    pthread_mutex_t    yield_lock[BRICK_MAX_VCPUS];
+    pthread_cond_t     yield_cv[BRICK_MAX_VCPUS];
+    bool               yield_wake_pending[BRICK_MAX_VCPUS];
     _Atomic bool       stop_requested;
     _Atomic bool       running;
 
@@ -128,6 +128,7 @@ void     brick_input_push_serial(brick_input_t *in, uint8_t byte);
 bool     brick_input_pop_serial(brick_input_t *in, uint8_t *out_byte);
 
 /* vm_hv.c */
+void     brick_vm_wake_vcpu(brick_vm_t *vm, uint32_t vcpu_id);
 void     brick_vm_wake_yield(brick_vm_t *vm);
 
 /* audio_ca.c */

@@ -13,7 +13,7 @@
 
 #define BRICK_ABI_MAGIC         0x4B435242u  /* 'BRCK' */
 #define BRICK_ABI_VERSION       1u
-#define BRICK_MAX_VCPUS         4u
+#define BRICK_MAX_VCPUS         8u
 
 /*
  * Guest Intermediate Physical Address (IPA) Memory Map
@@ -23,32 +23,34 @@
  * AuroraCsmHwMmu.c passes VerifyIdentityMap1to1() and uses native ARM64
  * 2 MiB L2 superpages for guest x86/x64 large pages.
  *
- * Total runtime footprint below Guest RAM: 1024 MiB [0x1_0000_0000..0x1_4000_0000).
- * Guest x86/x64 RAM starts at 0x1_4000_0000 (5.0 GiB), leaving 59 GiB inside
- * a 36-bit (64 GiB) IPA space (8 GiB RAM ends at 13.0 GiB).
+ * Total runtime footprint below Guest RAM: 2.0 GiB [0x1_0000_0000..0x1_8000_0000).
+ * Guest x86/x64 RAM starts at 0x1_8000_0000 (6.0 GiB), leaving 58 GiB inside
+ * a 36-bit (64 GiB) IPA space (8 GiB RAM ends at 14.0 GiB).
+ * HWMMU and JIT regions are dynamically sized by the host to active num_vcpus,
+ * and unused slots in .noinit (gStaticJitCtx/gHwMmuState) remain untouched (0 RSS).
  */
-#define BRICK_IPA_GUEST_BASE    0x100000000ULL  /* 256 MiB: EL1 image, gStaticJitCtx[4] (524K 8-way), stacks, HwMmuVecPage */
-#define BRICK_IPA_GUEST_SIZE    (256ULL << 20)
+#define BRICK_IPA_GUEST_BASE    0x100000000ULL  /* 512 MiB: EL1 image, lazy .noinit gStaticJitCtx[8], stacks, HwMmuVecPage */
+#define BRICK_IPA_GUEST_SIZE    (512ULL << 20)
 
-#define BRICK_IPA_SHARED_BASE   0x110000000ULL  /* 2 MiB: brick_shared_t + initial TTBR0 tables */
+#define BRICK_IPA_SHARED_BASE   0x120000000ULL  /* 2 MiB: brick_shared_t + initial TTBR0 tables */
 #define BRICK_IPA_SHARED_SIZE   (2ULL << 20)
 
-#define BRICK_IPA_VRAM_BASE     0x110200000ULL  /* 16 MiB: Guest VGA/VBE/GOP LFB (CSM_GPA_LFB_SIZE) */
+#define BRICK_IPA_VRAM_BASE     0x120200000ULL  /* 16 MiB: Guest VGA/VBE/GOP LFB (CSM_GPA_LFB_SIZE) */
 #define BRICK_IPA_VRAM_SIZE     (16ULL << 20)
 
-#define BRICK_IPA_SCRATCH_BASE  0x111200000ULL  /* 16 MiB: ROMs, CodePageBmp, bounce, ApVcpus, RenderBuf */
+#define BRICK_IPA_SCRATCH_BASE  0x121200000ULL  /* 16 MiB: ROMs, CodePageBmp, bounce, ApVcpus, RenderBuf */
 #define BRICK_IPA_SCRATCH_SIZE  (16ULL << 20)
 
-#define BRICK_IPA_HWMMU_BASE    0x112200000ULL  /* 144 MiB: 4 x 36 MiB per-vCPU HwMmuArena (2.09M ExTable entries) */
+#define BRICK_IPA_HWMMU_BASE    0x122200000ULL  /* Up to 288 MiB: N x 36 MiB per-vCPU HwMmuArena (2.09M ExTable entries) */
 #define BRICK_IPA_HWMMU_STRIDE  (36ULL << 20)
 #define BRICK_IPA_HWMMU_SIZE    (BRICK_IPA_HWMMU_STRIDE * BRICK_MAX_VCPUS)
 
-#define BRICK_IPA_JIT_BASE      0x11B200000ULL  /* 512 MiB: 4 x 128 MiB per-vCPU JIT code caches */
+#define BRICK_IPA_JIT_BASE      0x135000000ULL  /* Up to 1024 MiB: N x 128 MiB per-vCPU JIT code caches */
 #define BRICK_IPA_JIT_BSP_SIZE  (128ULL << 20)
 #define BRICK_IPA_JIT_AP_SIZE   (128ULL << 20)
 #define BRICK_IPA_JIT_SIZE      (BRICK_IPA_JIT_BSP_SIZE + BRICK_IPA_JIT_AP_SIZE * (BRICK_MAX_VCPUS - 1u))
 
-#define BRICK_IPA_RAM_BASE      0x140000000ULL  /* Guest x86/x64 RAM (2 MiB aligned, dynamic size) */
+#define BRICK_IPA_RAM_BASE      0x180000000ULL  /* Guest x86/x64 RAM (6.0 GiB base, 2 MiB aligned, dynamic size) */
 
 /* Layout inside BRICK_IPA_SHARED_BASE (2 MiB total) */
 #define BRICK_SHARED_HDR_OFF    0x000000ULL     /* 4 KiB: brick_shared_t */
@@ -158,6 +160,7 @@ enum {
     BRICK_HVC_VCPU_START    = 0x10u, /* x1=vcpu_id, x2=entry_ipa -> x0=ok */
     BRICK_HVC_VCPU_STOP     = 0x11u, /* current AP exiting */
     BRICK_HVC_YIELD         = 0x12u, /* x1=sleep_us */
+    BRICK_HVC_VCPU_WAKE     = 0x13u, /* x1=target_vcpu_id */
 };
 
 #endif /* BRICK_ABI_H_ */

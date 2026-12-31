@@ -1,0 +1,695 @@
+From 393dabb0b3e460b79cd1a6dd954364a94be1b8c4 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Thu, 31 Dec 2026 14:57:08 +0700
+Subject: [PATCH] AuroraCsm: split 2-hash ExecBloom, surgical GlobalCrossChains
+ SMC unpatch, and PM_TMR IN EAX,DX JIT
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmCore.c    |   4 +-
+ AuroraCsmJitA64.c  | 286 ++++++++++++++++++++++++++++++++++++++-------
+ AuroraCsmMachine.h |  13 ++-
+ AuroraCsmMmu.c     |  90 +++++++++-----
+ 4 files changed, 314 insertions(+), 79 deletions(-)
+
+diff --git a/AuroraCsmCore.c b/AuroraCsmCore.c
+index a40c646..04a5b84 100644
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -484,7 +484,7 @@ CsmMachineInit(CSM_MACHINE *M, const CSM_HOST_OPS *HostOps,
+     return CSM_FALSE;
+   }
+ 
+-  // Initialize AArch64 hardware-TSO JIT if enabled (96 MiB BSP code cache, fallback 64 MiB)
++  // Initialize AArch64 hardware-TSO JIT if enabled (126 MiB BSP code cache, fallback 96/64 MiB)
+   if (EnableJit) {
+     if (!CsmJitInit(M, 126u * 1024u * 1024u) && !CsmJitInit(M, 96u * 1024u * 1024u)) {
+       CsmJitInit(M, 64u * 1024u * 1024u);
+@@ -783,7 +783,7 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+ 
+   CsmSetVcpuId(VcpuId);
+ 
+-  // Initialize this AP's dedicated lock-free AArch64 JIT cache (64 MiB, fallback 32 MiB)
++  // Initialize this AP's dedicated lock-free AArch64 JIT cache (126 MiB, fallback 64/32 MiB)
+   if (M->JitEnabled) {
+     if (!CsmJitInitForVcpu(M, VcpuId, 126u * 1024u * 1024u) &&
+         !CsmJitInitForVcpu(M, VcpuId, 64u * 1024u * 1024u)) {
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 05ed6ce..1bc3285 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -123,7 +123,8 @@ typedef struct CSM_ALIGNED(32) {
+   CSM_U64  LinearRip;   // +0x00
+   CSM_U64  KeyGen;      // +0x08
+   void     *NativeCode; // +0x10
+-  CSM_U64  Pad;         // +0x18
++  CSM_U32  PhysIdx;     // +0x18 (PhysPage >> 12)
++  CSM_U32  PhysIdx2;    // +0x1C (0xFFFFFFFF if single-page)
+ } CSM_JIT_FAST_ENTRY;
+ 
+ typedef struct {
+@@ -217,6 +218,8 @@ typedef struct {
+ typedef struct {
+   CSM_U32  *PatchPtr;
+   CSM_U32  OrigWord;
++  CSM_U32  DstPhysIdx;
++  CSM_U32  DstPhysIdx2;
+ } CSM_JIT_CROSS_CHAIN;
+ 
+ typedef struct {
+@@ -225,6 +228,8 @@ typedef struct {
+   CSM_U32     BudgetBrWordIdx;      // B.LE -> ColdExit_Target
+   CSM_U32     PatchWordIdx;         // B/BL -> DirectTarget or ColdDispatch_Target
+   CSM_U32     OrigColdDispWord;     // Fallback B/BL ColdDispatch_Target word for cross-page unpatch
++  CSM_U32     DstPhysIdx;           // Target block PhysPage >> 12 (for surgical cross-chain SMC unpatch)
++  CSM_U32     DstPhysIdx2;          // Target block page 2 idx (0xFFFFFFFF if single-page)
+   void        *DirectTarget;        // Pre-resolved target (same-page or cross-page FastMap)
+   JIT_VIRT_CC ExitVirtCc;           // Virtual deferred flags to flush on ColdExit / ColdDispatch
+   CSM_BOOL    SamePage;
+@@ -317,7 +322,8 @@ struct CSM_JIT_CTX {
+   CSM_U64            CcRes;                        // Offset 0x018 (deferred ALU result)
+   CSM_U64            CcA;                          // Offset 0x020 (deferred ALU operand A)
+   CSM_U64            CcB;                          // Offset 0x028 (deferred ALU operand B)
+-  CSM_U64            PadHotLine[2];                // Offset 0x030..0x03F (keep cache line 0 read-hot!)
++  CSM_U64            PmTmrStartVct;                // Offset 0x030 (CNTVCT_EL0 corresponding to PmStartNs)
++  CSM_U64            PmTmrMul64;                   // Offset 0x038 (floor(2^64 * 3579545 / CNTFRQ_EL0))
+   CSM_U64            LastPatchPtr;                 // Offset 0x040 (ColdDispatch runtime chain patch site)
+   CSM_U64            LastPatchRip;                 // Offset 0x048 (TargetRip for LastPatchPtr)
+   CSM_U64            BurstInitBudget;              // Offset 0x050 (BurstDone = BurstInitBudget - X15!)
+@@ -327,6 +333,7 @@ struct CSM_JIT_CTX {
+   CSM_U8        *CodeBase;
+   CSM_SIZE      CodeCap;
+   CSM_SIZE      CodeUsed;
++  CSM_SIZE      StubsStart;
+   CSM_SIZE      StubsEnd;
+   void          *TrampolineEntry;
+   void          *TrampolineExit;
+@@ -339,6 +346,7 @@ struct CSM_JIT_CTX {
+   volatile CSM_U32 GlobalSmcGen;
+   CSM_U32       LastChainLocalSmc;
+   CSM_U32       LastChainGlobalSmc;
++  CSM_U32       LastSmcGlobalRingSeq;
+   CSM_U32       LastChainGlobalGen;
+   CSM_U32       LastChainLocalGen;
+   CSM_U32       LastBurstKeyFlags;
+@@ -1455,6 +1463,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+   CSM_BOOL PreChainCrossGlobal = CSM_FALSE;
+   CSM_BOOL PreChainCrossLocal  = CSM_FALSE;
+   void    *DirectTarget        = NULL;
++  CSM_U32  DstPhysIdx          = 0xFFFFFFFFu;
++  CSM_U32  DstPhysIdx2         = 0xFFFFFFFFu;
+ 
+   if (SamePage) {
+     if (TargetRip == E->BlockLinearRip) {
+@@ -1474,11 +1484,22 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+       if ((Fe->KeyGen == E->Ctx->GlobalKeyGen || (IsFlatNoPg && Fe->KeyGen == E->Ctx->ActiveKeyGen)) &&
+           (E->Ctx->GlobalCrossCount + E->DirectExitCount + 1u < JIT_MAX_CROSS_CHAINS)) {
+         DirectTarget        = Fe->NativeCode;
++        DstPhysIdx          = Fe->PhysIdx;
++        DstPhysIdx2         = Fe->PhysIdx2;
+         PreChainCrossGlobal = CSM_TRUE;
+       }
+     }
+   }
+ 
++  if (DirectTarget != NULL) {
++    CSM_S64 DBytes = (CSM_S64)(CSM_SIZE)DirectTarget - (CSM_S64)(CSM_SIZE)E->BlockDstCode;
++    if (DBytes < -(126LL * 1024LL * 1024LL) || DBytes > (126LL * 1024LL * 1024LL)) {
++      DirectTarget        = NULL;
++      PreChainCrossGlobal = CSM_FALSE;
++      PreChainCrossLocal  = CSM_FALSE;
++    }
++  }
++
+   CSM_U32 PatchWIdx = E->Pos;
+   if (DirectTarget != NULL) {
+     if (IsCall) {
+@@ -1500,6 +1521,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+   De->BudgetBrWordIdx     = BudgetBr;
+   De->PatchWordIdx        = PatchWIdx;
+   De->OrigColdDispWord    = 0u;
++  De->DstPhysIdx          = DstPhysIdx;
++  De->DstPhysIdx2         = DstPhysIdx2;
+   De->DirectTarget        = DirectTarget;
+   De->ExitVirtCc          = ExitVirtCc;
+   De->SamePage            = SamePage;
+@@ -6542,6 +6565,24 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+     }
+   }
+ 
++  // 0xED : IN EAX, DX (Ring 0 fast-path for ACPI PM_TMR port 0x0608 — 4.7M+ hits!)
++  if (Op == 0xEDu && !E->Cpl3 && !Has66 && !HasLock && E->Ctx && E->Ctx->PmTmrMul64 != 0ULL) {
++    JitBeforeWriteA64Reg(E, A64_X24);
++    E->NzcvKind = NZCV_NONE;
++    EmitUbfx(E, CSM_FALSE, A64_X0, A64_X26, 0u, 16u);
++    EmitCmpImm12(E, CSM_FALSE, A64_X0, 0x0608u);
++    EmitBailIfCond(E, A64_CC_NE);
++    JitInvalidateMemCacheForX86(E, X86_RAX);
++    EmitMrsCntvct(E, A64_X0);
++    EmitLdpOff64(E, A64_X1, A64_X2, A64_X20, (CSM_U32)CSM_OFFSETOF(CSM_JIT_CTX, PmTmrStartVct));
++    EmitSubReg(E, CSM_TRUE, CSM_TRUE, A64_X0, A64_X0, A64_X1, A64_SH_LSL, 0u);
++    EmitCsel(E, CSM_TRUE, A64_X0, A64_X0, A64_XZR, A64_CC_HS);
++    EmitWord(E, 0x9BC27C00u); // UMULH X0, X0, X2
++    EmitMovReg(E, CSM_FALSE, A64_X24, A64_X0); // RAX = (u32)PmTmr
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
+   // 0xFA : CLI (Ring 0 fast-path: clears IF bit 9 of X23 in 1 instruction — 512K+ hits!)
+   if (Op == 0xFAu && !E->Cpl3) {
+     EmitBfi(E, CSM_TRUE, A64_X23, A64_XZR, 9u, 1u);
+@@ -8673,22 +8714,32 @@ static CSM_BOOL JitBuildRuntimeStubs(CSM_MACHINE *M, CSM_JIT_CTX *Ctx) {
+   if (Aligned > Ctx->CodeCap) {
+     return CSM_FALSE;
+   }
++  // Center runtime stubs at midpoint when CodeCap > 128 MiB so ALL blocks across
++  // the full 252 MiB cache stay within ARM64's +/-128 MiB B/BL direct-branch range!
++  CSM_SIZE StubOff = (Ctx->CodeCap > (128u * 1024u * 1024u))
++                         ? ((Ctx->CodeCap / 2u) & ~(CSM_SIZE)(JIT_CODE_ALIGN - 1u))
++                         : 0u;
++  if (StubOff + Aligned > Ctx->CodeCap) {
++    StubOff = 0u;
++  }
++  CSM_U8 *StubDst = Ctx->CodeBase + StubOff;
+ 
+   if (M->Host.JitWriteProtect) {
+     M->Host.JitWriteProtect(CSM_TRUE);
+   }
+-  CsmCopyMem(Ctx->CodeBase, Em->Buf, Bytes);
+-  JitFlushICache(M, Ctx->CodeBase, Bytes);
++  CsmCopyMem(StubDst, Em->Buf, Bytes);
++  JitFlushICache(M, StubDst, Bytes);
+   if (M->Host.JitWriteProtect) {
+     M->Host.JitWriteProtect(CSM_FALSE);
+   }
+ 
+-  Ctx->TrampolineEntry      = Ctx->CodeBase + (CSM_SIZE)EntryWord    * 4u;
+-  Ctx->TrampolineExit       = Ctx->CodeBase + (CSM_SIZE)ExitWord     * 4u;
+-  Ctx->IndirectDispatchStub = Ctx->CodeBase + (CSM_SIZE)DispWord     * 4u;
+-  Ctx->MaterializeFlagsStub = Ctx->CodeBase + (CSM_SIZE)MatFlagsWord * 4u;
+-  Ctx->StubsEnd             = Aligned;
+-  Ctx->CodeUsed             = Aligned;
++  Ctx->TrampolineEntry      = StubDst + (CSM_SIZE)EntryWord    * 4u;
++  Ctx->TrampolineExit       = StubDst + (CSM_SIZE)ExitWord     * 4u;
++  Ctx->IndirectDispatchStub = StubDst + (CSM_SIZE)DispWord     * 4u;
++  Ctx->MaterializeFlagsStub = StubDst + (CSM_SIZE)MatFlagsWord * 4u;
++  Ctx->StubsStart           = StubOff;
++  Ctx->StubsEnd             = StubOff + Aligned;
++  Ctx->CodeUsed             = (StubOff > 0u) ? JIT_CODE_ALIGN : Aligned;
+   return CSM_TRUE;
+ }
+ 
+@@ -9443,15 +9494,91 @@ static void JitUnpatchCrossChains(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_
+   *CountPtr = 0u;
+ }
+ 
++static inline CSM_BOOL JitIsValidCodePatchPtr(const CSM_JIT_CTX *Ctx, CSM_U64 PtrAddr) {
++  CSM_U64 Base = (CSM_U64)(CSM_SIZE)Ctx->CodeBase;
++  if (PtrAddr < Base || PtrAddr + 4ULL > Base + Ctx->CodeUsed || (PtrAddr & 3ULL) != 0ULL) {
++    return CSM_FALSE;
++  }
++  if (PtrAddr + 4ULL > Base + Ctx->StubsStart && PtrAddr < Base + Ctx->StubsEnd) {
++    return CSM_FALSE;
++  }
++  return CSM_TRUE;
++}
++
++// Surgically unpatch ONLY cross-chains whose target physical page matches InvPages[0..InvCount-1].
++static void JitUnpatchCrossChainsMatching(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_U32 *CountPtr,
++                                          const CSM_U32 *InvPages, CSM_U32 InvCount) {
++  CSM_U32 Count = *CountPtr;
++  if (Count == 0u || InvCount == 0u) {
++    return;
++  }
++  CSM_U32 *Flushed[64];
++  CSM_U32  FlushCnt = 0u;
++  CSM_BOOL WpOn = CSM_FALSE;
++  CSM_U32  WriteIdx = 0u;
++
++  for (CSM_U32 i = 0u; i < Count; i++) {
++    CSM_U32 D1 = Arr[i].DstPhysIdx;
++    CSM_U32 D2 = Arr[i].DstPhysIdx2;
++    CSM_BOOL Hit = (D1 == 0xFFFFFFFFu);
++    if (!Hit) {
++      for (CSM_U32 k = 0u; k < InvCount; k++) {
++        if (InvPages[k] == D1 || (D2 != 0xFFFFFFFFu && InvPages[k] == D2)) {
++          Hit = CSM_TRUE;
++          break;
++        }
++      }
++    }
++    if (!Hit) {
++      if (WriteIdx != i) {
++        Arr[WriteIdx] = Arr[i];
++      }
++      WriteIdx++;
++    } else if (Arr[i].PatchPtr != NULL) {
++      if (!WpOn && M->Host.JitWriteProtect) {
++        M->Host.JitWriteProtect(CSM_TRUE);
++        WpOn = CSM_TRUE;
++      }
++      CSM_U32 *Ptr = Arr[i].PatchPtr;
++      *Ptr = Arr[i].OrigWord;
++      if (M->Host.FlushICache) {
++        M->Host.FlushICache(Ptr, 4u);
++      } else {
++        __asm__ volatile ("dc cvau, %0" : : "r"(Ptr) : "memory");
++        if (FlushCnt < 64u) {
++          Flushed[FlushCnt++] = Ptr;
++        } else {
++          __asm__ volatile ("dsb ish" : : : "memory");
++          for (CSM_U32 f = 0u; f < FlushCnt; f++) {
++            __asm__ volatile ("ic ivau, %0" : : "r"(Flushed[f]) : "memory");
++          }
++          __asm__ volatile ("ic ivau, %0\n\tdsb ish\n\tisb" : : "r"(Ptr) : "memory");
++          FlushCnt = 0u;
++        }
++      }
++    }
++  }
++  if (!M->Host.FlushICache && FlushCnt > 0u) {
++    __asm__ volatile ("dsb ish" : : : "memory");
++    for (CSM_U32 f = 0u; f < FlushCnt; f++) {
++      __asm__ volatile ("ic ivau, %0" : : "r"(Flushed[f]) : "memory");
++    }
++    __asm__ volatile ("dsb ish\n\tisb" : : : "memory");
++  }
++  if (WpOn && M->Host.JitWriteProtect) {
++    M->Host.JitWriteProtect(CSM_FALSE);
++  }
++  *CountPtr = WriteIdx;
++}
++
+ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *PatchPtr,
+-                                   void *TargetCode, CSM_BOOL IsGlobalOrFlat) {
++                                   void *TargetCode, CSM_BOOL IsGlobalOrFlat,
++                                   CSM_U32 DstPhysIdx, CSM_U32 DstPhysIdx2) {
+   if (!PatchPtr || !TargetCode) {
+     return;
+   }
+-  CSM_U64 PtrAddr  = (CSM_U64)(CSM_SIZE)PatchPtr;
+-  CSM_U64 CodeLo   = (CSM_U64)(CSM_SIZE)(Ctx->CodeBase + Ctx->StubsEnd);
+-  CSM_U64 CodeHi   = (CSM_U64)(CSM_SIZE)(Ctx->CodeBase + Ctx->CodeUsed);
+-  if (PtrAddr < CodeLo || PtrAddr + 4ULL > CodeHi || (PtrAddr & 3ULL) != 0ULL) {
++  CSM_U64 PtrAddr = (CSM_U64)(CSM_SIZE)PatchPtr;
++  if (!JitIsValidCodePatchPtr(Ctx, PtrAddr)) {
+     return;
+   }
+   CSM_U32 OrigWord = *PatchPtr;
+@@ -9467,8 +9594,10 @@ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *Pa
+   if (*CountPtr >= JIT_MAX_CROSS_CHAINS) {
+     return;
+   }
+-  Arr[*CountPtr].PatchPtr = PatchPtr;
+-  Arr[*CountPtr].OrigWord = OrigWord;
++  Arr[*CountPtr].PatchPtr    = PatchPtr;
++  Arr[*CountPtr].OrigWord    = OrigWord;
++  Arr[*CountPtr].DstPhysIdx  = DstPhysIdx;
++  Arr[*CountPtr].DstPhysIdx2 = DstPhysIdx2;
+   (*CountPtr)++;
+ 
+   CSM_U32 Word = (OrigWord & 0xFC000000u) | ((CSM_U32)DeltaWords & 0x03FFFFFFu);
+@@ -9525,6 +9654,10 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+                                         CSM_U32 StartPageGen2,
+                                         CSM_U8 CrossIsGlobal, CSM_U32 CrossTlbGen,
+                                         CSM_U32 PhysPage2Idx) {
++  // Hop over centered runtime stubs [StubsStart..StubsEnd) cleanly!
++  if (Ctx->CodeUsed < Ctx->StubsStart && Ctx->CodeUsed + JIT_MIN_FREE_BYTES > Ctx->StubsStart) {
++    Ctx->CodeUsed = Ctx->StubsEnd;
++  }
+   // Ensure space in CodeCache (and ExTable when HW MMU active) BEFORE resolving direct branches!
+   if (Ctx->CodeUsed + JIT_MIN_FREE_BYTES > Ctx->CodeCap ||
+       (Ctx->HwMmuActive && Ctx->ExCount + JIT_MAX_HW_EX > Ctx->ExCap)) {
+@@ -10139,12 +10272,16 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+       Blk->ChainTargetOff[Blk->ChainCount] = (CSM_U16)(De->TargetRip & 0xFFFu);
+       Blk->ChainCount++;
+     } else if (De->PreChainCrossGlobal && Ctx->GlobalCrossCount < JIT_MAX_CROSS_CHAINS) {
+-      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].PatchPtr = (CSM_U32 *)DstCode + De->PatchWordIdx;
+-      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].OrigWord = De->OrigColdDispWord;
++      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].PatchPtr    = (CSM_U32 *)DstCode + De->PatchWordIdx;
++      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].OrigWord    = De->OrigColdDispWord;
++      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].DstPhysIdx  = De->DstPhysIdx;
++      Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].DstPhysIdx2 = De->DstPhysIdx2;
+       Ctx->GlobalCrossCount++;
+     } else if (De->PreChainCrossLocal && Ctx->LocalCrossCount < JIT_MAX_CROSS_CHAINS) {
+-      Ctx->LocalCrossChains[Ctx->LocalCrossCount].PatchPtr = (CSM_U32 *)DstCode + De->PatchWordIdx;
+-      Ctx->LocalCrossChains[Ctx->LocalCrossCount].OrigWord = De->OrigColdDispWord;
++      Ctx->LocalCrossChains[Ctx->LocalCrossCount].PatchPtr    = (CSM_U32 *)DstCode + De->PatchWordIdx;
++      Ctx->LocalCrossChains[Ctx->LocalCrossCount].OrigWord    = De->OrigColdDispWord;
++      Ctx->LocalCrossChains[Ctx->LocalCrossCount].DstPhysIdx  = De->DstPhysIdx;
++      Ctx->LocalCrossChains[Ctx->LocalCrossCount].DstPhysIdx2 = De->DstPhysIdx2;
+       Ctx->LocalCrossCount++;
+     }
+   }
+@@ -10326,6 +10463,23 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+       CSM_U64 Diff  = (Est >= Ref) ? (Est - Ref) : (Ref - Est);
+       if (Diff < 120000000ULL) { // Within 50ms -> exact same monotonic epoch!
+         Ctx->TscCntvctScale = (CSM_U32)Scale;
++        if (Frq > 3579545ULL) {
++          CSM_U64 PmS = M->Pci.PmStartNs;
++          Ctx->PmTmrStartVct = (PmS / 1000000000ULL) * Frq +
++                               ((PmS % 1000000000ULL) * Frq) / 1000000000ULL;
++          CSM_U64 Rem = 3579545ULL;
++          CSM_U64 Quot = 0ULL;
++          for (CSM_U32 b = 0u; b < 64u; b++) {
++            CSM_BOOL Carry = (Rem >> 63) != 0ULL;
++            Rem <<= 1;
++            Quot <<= 1;
++            if (Carry || Rem >= Frq) {
++              Rem -= Frq;
++              Quot |= 1ULL;
++            }
++          }
++          Ctx->PmTmrMul64 = Quot;
++        }
+       }
+     }
+   }
+@@ -10356,6 +10510,7 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+   }
+ #endif
+ 
++  Ctx->LastSmcGlobalRingSeq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_ACQUIRE);
+   *JitSlot = Ctx;
+   if (VcpuId == 0u) {
+     M->JitEnabled = CSM_TRUE;
+@@ -10420,12 +10575,13 @@ void CsmJitInvalidateAll(CSM_MACHINE *M) {
+   if (!Ctx) {
+     return;
+   }
+-  // Keep runtime stubs at [0..StubsEnd) intact!
+-  Ctx->CodeUsed         = Ctx->StubsEnd;
+-  Ctx->ExCount          = 0u;
+-  Ctx->GlobalCrossCount = 0u;
+-  Ctx->LocalCrossCount  = 0u;
+-  Ctx->LastPatchPtr     = 0ULL;
++  // Keep runtime stubs at [StubsStart..StubsEnd) intact (and never emit at word offset 0)!
++  Ctx->CodeUsed             = (Ctx->StubsStart > 0u) ? JIT_CODE_ALIGN : Ctx->StubsEnd;
++  Ctx->ExCount              = 0u;
++  Ctx->GlobalCrossCount     = 0u;
++  Ctx->LocalCrossCount      = 0u;
++  Ctx->LastPatchPtr         = 0ULL;
++  Ctx->LastSmcGlobalRingSeq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_ACQUIRE);
+   // Always zero FastMap & clear ActiveKeyGen/GlobalKeyGen when resetting CodeUsed so
+   // no stale pre-flush NativeCode pointer can ever be pre-chained or dispatched!
+   CsmZeroMem(Ctx->FastMap, sizeof(Ctx->FastMap));
+@@ -10453,10 +10609,23 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
+   if (JitPhysToCodeBit(M, PhysPage, &BitIdx)) {
+     __atomic_fetch_and(&M->CodePageBmp[BitIdx >> 3], (CSM_U8)~(1u << (BitIdx & 7u)), __ATOMIC_RELEASE);
+   }
+-  // Exact 16 GiB physical page generation increment (zero hash collisions!) BEFORE
+-  // selectively notifying ONLY vCPUs that have actually compiled code from PhysPage!
++  // Exact 16 GiB physical page generation increment (zero hash collisions!) and record
++  // invalidated PhysPageIdx in SmcGlobalRing BEFORE notifying affected vCPUs!
+   CSM_U32 GenSlot = (CSM_U32)((PhysPage >> 12) & JIT_PAGE_GEN_MASK);
+   __atomic_fetch_add(&gSharedPageGen[GenSlot], 1u, __ATOMIC_SEQ_CST);
++  if (M->NumVcpus > 1u) {
++    while (__atomic_exchange_n(&M->SmcRingLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++      __asm__ volatile ("yield");
++    }
++    CSM_U32 Seq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_RELAXED);
++    __atomic_store_n(&M->SmcGlobalRing[Seq & 1023u], GenSlot, __ATOMIC_RELAXED);
++    __atomic_store_n(&M->SmcGlobalGen, Seq + 1u, __ATOMIC_RELEASE);
++    __atomic_store_n(&M->SmcRingLock, 0u, __ATOMIC_RELEASE);
++  } else {
++    CSM_U32 Seq = M->SmcGlobalGen;
++    M->SmcGlobalRing[Seq & 1023u] = GenSlot;
++    M->SmcGlobalGen = Seq + 1u;
++  }
+   CSM_U32 W   = GenSlot >> 6;
+   CSM_U64 Bit = 1ULL << (GenSlot & 63u);
+   CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
+@@ -10472,7 +10641,6 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
+       }
+     }
+   }
+-  __atomic_fetch_add(&M->SmcGlobalGen, 1u, __ATOMIC_RELEASE);
+ }
+ 
+ #if CSM_JIT_AARCH64
+@@ -10647,17 +10815,36 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+                        (TsoActive ? 0x80u : 0u) |
+                        (SseReady ? 0x100u : 0u);
+ 
+-    // Keep cross-page direct chains coherent across CR3 / INVLPG / per-vCPU filtered SMC!
++    // Keep cross-page direct chains coherent across CR3 / INVLPG / surgical per-page SMC!
+     CSM_U32 GlobalSmc = __atomic_load_n(&Ctx->GlobalSmcGen, __ATOMIC_ACQUIRE);
+     CSM_U32 LocalSmc  = __atomic_load_n(&Ctx->LocalSmcGen, __ATOMIC_ACQUIRE);
+-    if (GlobalSmc != Ctx->LastChainGlobalSmc || Cpu->TlbGlobalGen != Ctx->LastChainGlobalGen) {
++    if (Cpu->TlbGlobalGen != Ctx->LastChainGlobalGen) {
+       JitUnpatchCrossChains(M, Ctx->LocalCrossChains,  &Ctx->LocalCrossCount);
+       JitUnpatchCrossChains(M, Ctx->GlobalCrossChains, &Ctx->GlobalCrossCount);
+-      Ctx->LastChainGlobalSmc = GlobalSmc;
+-      Ctx->LastChainLocalSmc  = LocalSmc;
+-      Ctx->LastChainGlobalGen = Cpu->TlbGlobalGen;
+-      Ctx->LastChainLocalGen  = Cpu->TlbGen;
+-      Ctx->LastPatchPtr       = 0ULL;
++      Ctx->LastChainGlobalSmc   = GlobalSmc;
++      Ctx->LastChainLocalSmc    = LocalSmc;
++      Ctx->LastSmcGlobalRingSeq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_ACQUIRE);
++      Ctx->LastChainGlobalGen   = Cpu->TlbGlobalGen;
++      Ctx->LastChainLocalGen    = Cpu->TlbGen;
++      Ctx->LastPatchPtr         = 0ULL;
++    } else if (GlobalSmc != Ctx->LastChainGlobalSmc) {
++      JitUnpatchCrossChains(M, Ctx->LocalCrossChains, &Ctx->LocalCrossCount);
++      CSM_U32 CurSeq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_ACQUIRE);
++      CSM_U32 Delta  = CurSeq - Ctx->LastSmcGlobalRingSeq;
++      if (Delta > 0u && Delta <= 32u) {
++        CSM_U32 Inv[32];
++        for (CSM_U32 k = 0u; k < Delta; k++) {
++          Inv[k] = __atomic_load_n(&M->SmcGlobalRing[(Ctx->LastSmcGlobalRingSeq + k) & 1023u], __ATOMIC_RELAXED);
++        }
++        JitUnpatchCrossChainsMatching(M, Ctx->GlobalCrossChains, &Ctx->GlobalCrossCount, Inv, Delta);
++      } else if (Delta > 32u) {
++        JitUnpatchCrossChains(M, Ctx->GlobalCrossChains, &Ctx->GlobalCrossCount);
++      }
++      Ctx->LastSmcGlobalRingSeq = CurSeq;
++      Ctx->LastChainGlobalSmc   = GlobalSmc;
++      Ctx->LastChainLocalSmc    = LocalSmc;
++      Ctx->LastChainLocalGen    = Cpu->TlbGen;
++      Ctx->LastPatchPtr         = 0ULL;
+     } else if (LocalSmc != Ctx->LastChainLocalSmc || Cpu->TlbGen != Ctx->LastChainLocalGen) {
+       // MOV CR3 or user-space SMC: unpatch ONLY local chains; PTE_G=1 kernel chains stay 100% hot!
+       JitUnpatchCrossChains(M, Ctx->LocalCrossChains, &Ctx->LocalCrossCount);
+@@ -10847,9 +11034,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+       if (IsSamePagePatch && !TargetCrossPage) {
+         // Permanent same-page direct patch (crucial for L_AfterCall & deep burst edges!)
+         CSM_U64 PtrAddr = (CSM_U64)(CSM_SIZE)PatchPtr;
+-        CSM_U64 CodeLo  = (CSM_U64)(CSM_SIZE)(Ctx->CodeBase + Ctx->StubsEnd);
+-        CSM_U64 CodeHi  = (CSM_U64)(CSM_SIZE)(Ctx->CodeBase + Ctx->CodeUsed);
+-        if (PtrAddr >= CodeLo && PtrAddr + 4ULL <= CodeHi) {
++        if (JitIsValidCodePatchPtr(Ctx, PtrAddr)) {
+           CSM_U32 OrigWord = *PatchPtr;
+           CSM_S64 DeltaWords = ((CSM_S64)(CSM_SIZE)BlkCode - (CSM_S64)(CSM_SIZE)PatchPtr) >> 2;
+           if ((OrigWord & 0x7C000000u) == 0x14000000u &&
+@@ -10865,7 +11050,9 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+                  ((IsGlobalPage && (!TargetCrossPage || Blk->CrossIsGlobal)) ||
+                   ((KeyFlags & CSM_MODE_PG) == 0u))) {
+         // Persistent Global (PTE_G=1) or flat non-paged cross-page direct chain!
+-        JitPatchCrossChainSite(M, Ctx, PatchPtr, BlkCode, CSM_TRUE);
++        CSM_U32 D1 = (CSM_U32)((PhysPage >> 12) & JIT_PAGE_GEN_MASK);
++        CSM_U32 D2 = TargetCrossPage ? (Blk->PhysPage2Idx & JIT_PAGE_GEN_MASK) : 0xFFFFFFFFu;
++        JitPatchCrossChainSite(M, Ctx, PatchPtr, BlkCode, CSM_TRUE, D1, D2);
+       }
+     } else {
+       Ctx->LastPatchPtr = 0ULL;
+@@ -10877,9 +11064,20 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+     Ctx->FastMap[FIdx].LinearRip  = LinearRip;
+     Ctx->FastMap[FIdx].KeyGen     = FastIsGlobal ? GlobalKeyGen : ActiveKeyGen;
+     Ctx->FastMap[FIdx].NativeCode = BlkCode;
+-    CSM_U32 BIdx = (CSM_U32)((LinearRip >> 12) & 0xFFFFu);
+-    Cpu->ExecVaBloom[BIdx >> 6] |= (1ULL << (BIdx & 63u));
+-    Cpu->ExecVaBloomDirty = CSM_TRUE;
++    Ctx->FastMap[FIdx].PhysIdx    = (CSM_U32)((PhysPage >> 12) & JIT_PAGE_GEN_MASK);
++    Ctx->FastMap[FIdx].PhysIdx2   = TargetCrossPage ? (Blk->PhysPage2Idx & JIT_PAGE_GEN_MASK) : 0xFFFFFFFFu;
++    CSM_U64 ExecPg = LinearRip >> 12;
++    CSM_U32 H1     = (CSM_U32)((ExecPg ^ (ExecPg >> 17)) & 0x1FFFFu);
++    CSM_U32 H2     = (CSM_U32)(((ExecPg * 0x9E3779B97F4A7C15ULL) >> 47) & 0x1FFFFu);
++    if (FastIsGlobal) {
++      Cpu->ExecKernBloom[H1 >> 6] |= (1ULL << (H1 & 63u));
++      Cpu->ExecKernBloom[H2 >> 6] |= (1ULL << (H2 & 63u));
++      Cpu->ExecKernBloomDirty      = CSM_TRUE;
++    } else {
++      Cpu->ExecUserBloom[H1 >> 6] |= (1ULL << (H1 & 63u));
++      Cpu->ExecUserBloom[H2 >> 6] |= (1ULL << (H2 & 63u));
++      Cpu->ExecUserBloomDirty      = CSM_TRUE;
++    }
+ 
+     // Respect exact MaxSteps budget on bounded test runs
+     CSM_U32 Remaining = MaxInsns - Executed;
+diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
+index 37c4af0..2663fc3 100644
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -304,14 +304,16 @@ typedef struct CSM_ALIGNED(16) {
+   CSM_U64        TlbWriteDirty[CSM_TLB_ENTRIES / 64u];
+   CSM_U64        TlbExecDirty[CSM_TLB_ENTRIES / 64u];
+   CSM_BOOL       TlbInitialized;
+-  CSM_BOOL       ExecVaBloomDirty;
++  CSM_BOOL       ExecKernBloomDirty;
++  CSM_BOOL       ExecUserBloomDirty;
+   CSM_U8         TlbLarge2MBankMask; // Per-2MiB-bank hint bits (8 x 512 entries = 4096 TLB entries)
+   CSM_U8         TlbLarge4MBankMask; // Per-4MiB-bank hint bits (4 x 1024 entries = 4096 TLB entries)
+   CSM_BOOL       TlbHasLarge1G;      // Hint that >= 1 entry came from a 1 GiB PDPTE huge page
+ 
+-  // Exact 64K-bit page bloom filter of virtual pages currently cached in JIT FastMap
+-  // so INVLPG on non-executable data/pool/stack pages never flushes FastMap!
+-  CSM_U64        ExecVaBloom[1024];
++  // Split 2-hash 128K-bit page bloom filters (User/local vs Global/kernel) of virtual pages
++  // cached in JIT FastMap so INVLPG on data or user pages never flushes kernel GlobalCrossChains!
++  CSM_U64        ExecUserBloom[2048];
++  CSM_U64        ExecKernBloom[2048];
+ 
+   // Optional Bare-Metal EL1 4 KiB Hardware MMU Shadow Paging state (NULL on host SoftTLB)
+   void           *HwMmu;
+@@ -839,8 +841,9 @@ typedef struct CSM_MACHINE {
+   CSM_U32           DevLockDepth;
+   volatile CSM_U32  SmcGlobalGen;    // Bumped on cross-vCPU SMC page invalidation
+   volatile CSM_U32  CodePageMarkGen; // Bumped when any vCPU marks a new code page
+-  volatile CSM_U32  SmcRingLock;     // Serializes concurrent SmcCodeMarkRing writers on SMP
++  volatile CSM_U32  SmcRingLock;     // Serializes concurrent SmcCodeMarkRing/SmcGlobalRing writers on SMP
+   CSM_U64           SmcCodeMarkRing[4096]; // Recently marked code PhysPages for peer SMP HWMMU sync
++  CSM_U32           SmcGlobalRing[1024];   // Recently SMC-invalidated PhysPageIdx for surgical cross-chain unpatch
+   volatile CSM_U32  BspPendingNmi;   // Pending NMI targeted at BSP
+   volatile CSM_U32  BspHostSleeping; // 1 while BSP is parked in interruptible host yield
+   CSM_U64           LastFullDevTickNs;
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index 404e323..8ca1e3d 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -139,9 +139,13 @@ void CsmTlbFlushAll(CSM_CPU_STATE *Cpu) {
+   Cpu->TlbLarge2MBankMask = 0u;
+   Cpu->TlbLarge4MBankMask = 0u;
+   Cpu->TlbHasLarge1G      = CSM_FALSE;
+-  if (Cpu->ExecVaBloomDirty) {
+-    CsmZeroMem(Cpu->ExecVaBloom, sizeof(Cpu->ExecVaBloom));
+-    Cpu->ExecVaBloomDirty = CSM_FALSE;
++  if (Cpu->ExecKernBloomDirty) {
++    CsmZeroMem(Cpu->ExecKernBloom, sizeof(Cpu->ExecKernBloom));
++    Cpu->ExecKernBloomDirty = CSM_FALSE;
++  }
++  if (Cpu->ExecUserBloomDirty) {
++    CsmZeroMem(Cpu->ExecUserBloom, sizeof(Cpu->ExecUserBloom));
++    Cpu->ExecUserBloomDirty = CSM_FALSE;
+   }
+   if (Cpu->HwMmu != NULL) {
+     CsmHwMmuFlushAll(Cpu);
+@@ -179,11 +183,21 @@ void CsmTlbFlushNonGlobal(CSM_CPU_STATE *Cpu) {
+ 
+ void CsmTlbFlushPage(CSM_CPU_STATE *Cpu, CSM_U64 LinearAddr) {
+   CSM_U32 Idx  = (CSM_U32)((LinearAddr >> 12) & CSM_TLB_MASK);
+-  CSM_U32 BIdx = (CSM_U32)((LinearAddr >> 12) & 0xFFFFu);
+-  CSM_BOOL NeedExecFlush = CSM_FALSE;
+-
+-  if (Cpu->ExecVaBloomDirty && (Cpu->ExecVaBloom[BIdx >> 6] & (1ULL << (BIdx & 63u))) != 0ULL) {
+-    NeedExecFlush = CSM_TRUE;
++  CSM_U64 Page = LinearAddr >> 12;
++  CSM_U32 H1   = (CSM_U32)((Page ^ (Page >> 17)) & 0x1FFFFu);
++  CSM_U32 H2   = (CSM_U32)(((Page * 0x9E3779B97F4A7C15ULL) >> 47) & 0x1FFFFu);
++  CSM_BOOL NeedGlobalFlush = CSM_FALSE;
++  CSM_BOOL NeedLocalFlush  = CSM_FALSE;
++
++  if (Cpu->ExecKernBloomDirty &&
++      (Cpu->ExecKernBloom[H1 >> 6] & (1ULL << (H1 & 63u))) != 0ULL &&
++      (Cpu->ExecKernBloom[H2 >> 6] & (1ULL << (H2 & 63u))) != 0ULL) {
++    NeedGlobalFlush = CSM_TRUE;
++  }
++  if (Cpu->ExecUserBloomDirty &&
++      (Cpu->ExecUserBloom[H1 >> 6] & (1ULL << (H1 & 63u))) != 0ULL &&
++      (Cpu->ExecUserBloom[H2 >> 6] & (1ULL << (H2 & 63u))) != 0ULL) {
++    NeedLocalFlush = CSM_TRUE;
+   }
+   if (Cpu->HwMmu != NULL) {
+     CsmHwMmuFlushPage(Cpu, LinearAddr);
+@@ -209,13 +223,18 @@ void CsmTlbFlushPage(CSM_CPU_STATE *Cpu, CSM_U64 LinearAddr) {
+     CSM_BOOL HitW = CsmTlbSweepLarge(Cpu->TlbWrite, Cpu->TlbWriteDirty, Sw, Ew, CSM_TLB_FLAG_LARGE_2M, Base2M, ~0x1FFFFFULL, &AnyRem);
+     CSM_BOOL HitE = CsmTlbSweepLarge(Cpu->TlbExec,  Cpu->TlbExecDirty,  Sw, Ew, CSM_TLB_FLAG_LARGE_2M, Base2M, ~0x1FFFFFULL, &AnyRem);
+     if (HitE) {
+-      NeedExecFlush = CSM_TRUE;
+-    } else if ((HitR || HitW) && Cpu->ExecVaBloomDirty) {
+-      CSM_U32 Bw0 = (CSM_U32)(((Base2M >> 12) & 0xFFFFu) >> 6);
+-      for (CSM_U32 k = 0u; k < 8u; k++) {
+-        if (Cpu->ExecVaBloom[Bw0 + k] != 0ULL) {
+-          NeedExecFlush = CSM_TRUE;
+-          break;
++      NeedGlobalFlush = CSM_TRUE;
++    } else if (HitR || HitW) {
++      CSM_U64 P2M = Base2M >> 12;
++      CSM_U32 Bw0 = (CSM_U32)(((P2M ^ (P2M >> 17)) & 0x1FE00u) >> 6);
++      if (Cpu->ExecKernBloomDirty) {
++        for (CSM_U32 k = 0u; k < 8u; k++) {
++          if (Cpu->ExecKernBloom[Bw0 + k] != 0ULL) { NeedGlobalFlush = CSM_TRUE; break; }
++        }
++      }
++      if (!NeedGlobalFlush && Cpu->ExecUserBloomDirty) {
++        for (CSM_U32 k = 0u; k < 8u; k++) {
++          if (Cpu->ExecUserBloom[Bw0 + k] != 0ULL) { NeedLocalFlush = CSM_TRUE; break; }
+         }
+       }
+     }
+@@ -234,13 +253,18 @@ void CsmTlbFlushPage(CSM_CPU_STATE *Cpu, CSM_U64 LinearAddr) {
+     CSM_BOOL HitW = CsmTlbSweepLarge(Cpu->TlbWrite, Cpu->TlbWriteDirty, Sw, Ew, CSM_TLB_FLAG_LARGE_4M, Base4M, ~0x3FFFFFULL, &AnyRem);
+     CSM_BOOL HitE = CsmTlbSweepLarge(Cpu->TlbExec,  Cpu->TlbExecDirty,  Sw, Ew, CSM_TLB_FLAG_LARGE_4M, Base4M, ~0x3FFFFFULL, &AnyRem);
+     if (HitE) {
+-      NeedExecFlush = CSM_TRUE;
+-    } else if ((HitR || HitW) && Cpu->ExecVaBloomDirty) {
+-      CSM_U32 Bw0 = (CSM_U32)(((Base4M >> 12) & 0xFFFFu) >> 6);
+-      for (CSM_U32 k = 0u; k < 16u; k++) {
+-        if (Cpu->ExecVaBloom[Bw0 + k] != 0ULL) {
+-          NeedExecFlush = CSM_TRUE;
+-          break;
++      NeedGlobalFlush = CSM_TRUE;
++    } else if (HitR || HitW) {
++      CSM_U64 P4M = Base4M >> 12;
++      CSM_U32 Bw0 = (CSM_U32)(((P4M ^ (P4M >> 17)) & 0x1FC00u) >> 6);
++      if (Cpu->ExecKernBloomDirty) {
++        for (CSM_U32 k = 0u; k < 16u; k++) {
++          if (Cpu->ExecKernBloom[Bw0 + k] != 0ULL) { NeedGlobalFlush = CSM_TRUE; break; }
++        }
++      }
++      if (!NeedGlobalFlush && Cpu->ExecUserBloomDirty) {
++        for (CSM_U32 k = 0u; k < 16u; k++) {
++          if (Cpu->ExecUserBloom[Bw0 + k] != 0ULL) { NeedLocalFlush = CSM_TRUE; break; }
+         }
+       }
+     }
+@@ -255,20 +279,30 @@ void CsmTlbFlushPage(CSM_CPU_STATE *Cpu, CSM_U64 LinearAddr) {
+     CSM_BOOL HitR = CsmTlbSweepLarge(Cpu->TlbRead,  Cpu->TlbReadDirty,  0u, CSM_TLB_ENTRIES / 64u, CSM_TLB_FLAG_LARGE_1G, Base1G, ~0x3FFFFFFFULL, &AnyRem);
+     CSM_BOOL HitW = CsmTlbSweepLarge(Cpu->TlbWrite, Cpu->TlbWriteDirty, 0u, CSM_TLB_ENTRIES / 64u, CSM_TLB_FLAG_LARGE_1G, Base1G, ~0x3FFFFFFFULL, &AnyRem);
+     CSM_BOOL HitE = CsmTlbSweepLarge(Cpu->TlbExec,  Cpu->TlbExecDirty,  0u, CSM_TLB_ENTRIES / 64u, CSM_TLB_FLAG_LARGE_1G, Base1G, ~0x3FFFFFFFULL, &AnyRem);
+-    if (HitE || ((HitR || HitW) && Cpu->ExecVaBloomDirty)) {
+-      NeedExecFlush = CSM_TRUE;
++    if (HitE || ((HitR || HitW) && (Cpu->ExecKernBloomDirty || Cpu->ExecUserBloomDirty))) {
++      NeedGlobalFlush = CSM_TRUE;
+     }
+     if (!AnyRem) {
+       Cpu->TlbHasLarge1G = CSM_FALSE;
+     }
+   }
+ 
+-  if (NeedExecFlush) {
++  if (NeedGlobalFlush) {
+     Cpu->TlbGen++;
+     Cpu->TlbGlobalGen++;
+-    if (Cpu->ExecVaBloomDirty) {
+-      CsmZeroMem(Cpu->ExecVaBloom, sizeof(Cpu->ExecVaBloom));
+-      Cpu->ExecVaBloomDirty = CSM_FALSE;
++    if (Cpu->ExecKernBloomDirty) {
++      CsmZeroMem(Cpu->ExecKernBloom, sizeof(Cpu->ExecKernBloom));
++      Cpu->ExecKernBloomDirty = CSM_FALSE;
++    }
++    if (Cpu->ExecUserBloomDirty) {
++      CsmZeroMem(Cpu->ExecUserBloom, sizeof(Cpu->ExecUserBloom));
++      Cpu->ExecUserBloomDirty = CSM_FALSE;
++    }
++  } else if (NeedLocalFlush) {
++    Cpu->TlbGen++;
++    if (Cpu->ExecUserBloomDirty) {
++      CsmZeroMem(Cpu->ExecUserBloom, sizeof(Cpu->ExecUserBloom));
++      Cpu->ExecUserBloomDirty = CSM_FALSE;
+     }
+   }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

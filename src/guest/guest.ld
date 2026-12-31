@@ -1,8 +1,10 @@
 /*
  * Linker script for Brick's freestanding AArch64 EL1 guest payload.
  * Loaded 1:1 at BRICK_IPA_GUEST_BASE (0x1_0000_0000).
- * Top 1 MiB of the 32 MiB window [0x1_01F0_0000..0x1_0200_0000) is reserved for
- * per-vCPU EL1 stacks (4 x 256 KiB).
+ * Top 2 MiB of the 512 MiB window [0x1_1FE0_0000..0x1_2000_0000) is reserved for
+ * per-vCPU EL1 stacks (8 x 256 KiB).
+ * Large per-vCPU arrays (gStaticJitCtx[8], gHwMmuState[8]) reside in .noinit
+ * AFTER __bss_end so unused vCPU slots are never zeroed or faulted into RSS.
  */
 
 ENTRY(_start)
@@ -35,7 +37,13 @@ SECTIONS {
     . = ALIGN(4096);
     __bss_end = .;
 
-    ASSERT(__bss_end <= 0x10FF00000, "brick-guest image exceeds 255 MiB stack boundary")
+    .noinit (NOLOAD) : {
+        *(.noinit .noinit.*)
+    }
+    . = ALIGN(4096);
+    __noinit_end = .;
+
+    ASSERT(__noinit_end <= 0x11FE00000, "brick-guest image exceeds 510 MiB stack boundary")
 
     /DISCARD/ : {
         *(.comment)
