@@ -17,7 +17,7 @@ extern "C" {
 typedef struct {
     const char *title;          /* Window title prefix (default: "Brick") */
     uint32_t    init_width;     /* Initial window width in points (default: 1280) */
-    uint32_t    init_height;    /* Initial window height in points (default: 800) */
+    uint32_t    init_height;    /* Initial window height in points (default: 720) */
     bool        nearest_filter; /* true = crisp pixels, false = bilinear aspect-fit */
 } brick_ui_config_t;
 

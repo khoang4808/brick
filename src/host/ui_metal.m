@@ -463,6 +463,9 @@ static void *ui_vm_thread_main(void *arg) {
     _texH          = h;
     _writeSlot     = 0u;
     _lastValidSlot = -1;
+    if (self.window && w >= 320u && h >= 200u) {
+        [self.window setContentAspectRatio:NSMakeSize((CGFloat)w, (CGFloat)h)];
+    }
     return YES;
 }
 
@@ -662,10 +665,12 @@ static void *ui_vm_thread_main(void *arg) {
         float viewAspect = (viewH > 0.0f) ? (viewW / viewH) : 1.0f;
         float texAspect  = (float)w / (float)h;
         float scale[2]   = { 1.0f, 1.0f };
-        if (viewAspect > texAspect) {
-            scale[0] = texAspect / viewAspect;
-        } else if (viewAspect < texAspect) {
-            scale[1] = viewAspect / texAspect;
+        if (fabsf(viewAspect - texAspect) >= 0.01f) {
+            if (viewAspect > texAspect) {
+                scale[0] = texAspect / viewAspect;
+            } else {
+                scale[1] = viewAspect / texAspect;
+            }
         }
 
         [enc setRenderPipelineState:_pipeline];
@@ -918,7 +923,7 @@ void brick_ui_config_init(brick_ui_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->title          = "Brick";
     cfg->init_width     = 1280u;
-    cfg->init_height    = 800u;
+    cfg->init_height    = 720u;
     cfg->nearest_filter = false;
 }
 
@@ -937,7 +942,7 @@ brick_exit_reason_t brick_ui_run(brick_vm_t *vm, const brick_ui_config_t *ui_cfg
         brick_ui_config_init(&st.ui_cfg);
     }
     if (st.ui_cfg.init_width < 320u)  st.ui_cfg.init_width  = 1280u;
-    if (st.ui_cfg.init_height < 200u) st.ui_cfg.init_height = 800u;
+    if (st.ui_cfg.init_height < 200u) st.ui_cfg.init_height = 720u;
     pthread_mutex_init(&st.fb_lock, NULL);
 
     brick_callbacks_t cbs;
@@ -950,7 +955,20 @@ brick_exit_reason_t brick_ui_run(brick_vm_t *vm, const brick_ui_config_t *ui_cfg
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        NSRect rect = NSMakeRect(100, 100, st.ui_cfg.init_width, st.ui_cfg.init_height);
+        CGFloat winW = (CGFloat)st.ui_cfg.init_width;
+        CGFloat winH = (CGFloat)st.ui_cfg.init_height;
+        NSScreen *scr = [NSScreen mainScreen];
+        if (scr) {
+            NSRect vis = [scr visibleFrame];
+            CGFloat maxW = vis.size.width;
+            CGFloat maxH = (vis.size.height > 40.0) ? (vis.size.height - 40.0) : vis.size.height;
+            if (maxW > 320.0 && maxH > 200.0 && (winW > maxW || winH > maxH)) {
+                CGFloat s = fmin(maxW / winW, maxH / winH);
+                winW = floor(winW * s);
+                winH = floor(winH * s);
+            }
+        }
+        NSRect rect = NSMakeRect(100, 100, winW, winH);
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable |
@@ -961,6 +979,7 @@ brick_exit_reason_t brick_ui_run(brick_vm_t *vm, const brick_ui_config_t *ui_cfg
                                                            defer:NO];
         [window setReleasedWhenClosed:NO];
         [window setTitle:[NSString stringWithUTF8String:(st.ui_cfg.title ? st.ui_cfg.title : "Brick")]];
+        [window setContentAspectRatio:NSMakeSize((CGFloat)st.ui_cfg.init_width, (CGFloat)st.ui_cfg.init_height)];
         [window setAcceptsMouseMovedEvents:YES];
         [window center];
 

@@ -166,3 +166,13 @@ and patched in lexical order using the patches in this directory, keeping
       using `CNTVCT_EL0` + precomputed 64-bit `UMULH` reciprocal, eliminating ~4.7M interpreter
       fallbacks during Windows 11 boot and HAL timing loops (and adds centered runtime-stub
       support for >128 MiB caches if ever configured).
+
+14. **`0014-display-1280x720-gop-vbe-edid.patch`**
+    - Defaults UEFI GOP (`gGopModes[0]`) and Bochs BGA (`BgaRegs[1..2]`) to **1280×720×32 (16:9)**
+      in `AuroraCsmUefi.c` and `AuroraCsmDevices.c`.
+    - Updates the pre-assembled 16-bit Legacy VGA / VBE 3.0 Option ROM (`AuroraCsmVgaRom.h`) to
+      advertise VBE mode `0x0142` (`1280×720×32`) and a CEA-861 `1280×720 @ 60Hz` 16:9 preferred
+      EDID (`48cm × 27cm`, 74.25 MHz, product ID `0x0002`) so Windows `BasicDisplay.sys` boots
+      natively into 1280×720 rather than downgrading to 1024×768 / 800×600, while keeping standard
+      legacy VBE modes (including `0x0115` `800×600×32`) in `vbe_mode_table` for direct `INT 10h`
+      callers.
