@@ -231,3 +231,40 @@ and patched in lexical order using the patches in this directory, keeping
       pinned `V16..V31` so cross-page Data Aborts never partially corrupt `XMM[dst]`, flushes
       `VirtCc` before `MULX` operand loads, and enriches `CsmDeliverPendingException` triple-fault
       logging with originating/escalated vectors, `CR3`, `RSP`, `CPL`, `TR`, and `IDTR`.
+
+19. **`0019-hda-rirb-batch-irq-and-24bit-pcm.patch`**
+    - Fixes Windows 11 Intel ICH6 HDA audio initialization (`X` in taskbar / zero PCM output
+      when `hdaudbus.sys` sets `RINTCNT = 0xC0`) in `AuroraCsmAudioUsb.c`: asserts `RIRBSTS.RINTFL`
+      when `HdaProcessCorb()` finishes draining a CORB command batch with pending RIRB responses
+      (per Intel HDA 1.0a Sec 4.4.2.2 RIRB response interrupt timeout), preventing IRQ-driven
+      codec enumeration from stalling after 10 verbs.
+    - Adds 8-bit and 20/24/32-bit MSB-justified container PCM-to-S16 conversion in `CsmHdaTick()`
+      so all advertised HDA codec sample depths render cleanly through CoreAudio.
+
+20. **`0020-jit-crosspage-recovery-rdmsr-and-hot-vex-bmi2-ops.patch`**
+    - Eliminates cross-page JIT code-cache thrashing across `MOV CR3` context switches (previously
+      causing 54 full 126 MiB code-cache resets in 6 minutes on Windows 11 + Geekbench 7):
+      `JitLookupBlock()` now performs a non-faulting `CsmLinearTranslate()` fallback when
+      `TlbExec[NextLin]` missed after a `MOV CR3`, recovering `CrossTlbGen` in place with zero
+      bytes leaked into `CodeUsed`, and `JitTranslateBlock()` reuses any exact-key slot before
+      allocating a new way.
+    - Fixes the Ring-0 `RDMSR` fast-path shift bug (`EmitMovz(..., 0xC000u, 16u)` → `1u`, which
+      previously caused 100% of `0xC000_xxxx` MSR reads including `IA32_KERNEL_GS_BASE` to bail
+      720k+ times/min) and adds `0x10A` (`IA32_ARCH_CAPABILITIES`) and `0x1A0` (`IA32_MISC_ENABLE`).
+    - Adds native AArch64 NEON / GPR JIT lowering and exact 1-to-1 `JitPrescanFlagLiveness` rules
+      (verified 179,328/179,328 prescan encodings and 3,776/3,776 VEX/scalar differential tests,
+      0 failures) for the top measured Windows 11 & Geekbench 7 fallbacks:
+      - **BMI1/BMI2**: `PDEP` (`F2 0F 38 F5`, branchless set-bit-only loop, zero `NZCV` clobber),
+        `PEXT` (`F3 0F 38 F5`), and `BEXTR` (`00 0F 38 F7`).
+      - **x86 Scalar**: `JRCXZ`/`JECXZ` (`0xE3`, direct chaining), `LAHF` (`0x9F`), `SAHF` (`0x9E`),
+        `[LOCK] XCHG r/m8, r8` (`0x86`), and fault-atomic `POP r/m64/32` (`0x8F /0`, exact post-pop
+        `RSP` EA).
+      - **VEX Map 1 Moves**: `VMOVLPS`/`VMOVLPD`/`VMOVHLPS` (`0F 12/13`) and `VMOVHPS`/`VMOVHPD`/
+        `VMOVLHPS` (`0F 16/17`).
+      - **VEX Map 2 & Legacy SSSE3**: `VPSIGNB/W/D` (`08..0A`), `VPHADDW/D/SW` (`01..03`),
+        `VPHSUBW/D/SW` (`05..07`), `VPMULHRSW` (`0B`, exact widening `SMULL`+`RSHRN #15`),
+        `VPERMILPS`/`VPERMILPD` variable (`0C/0D`), `VPMASKMOVD/Q` (`8C/8E`) and `VMASKMOVPS/PD`
+        (`2C..2F`, race-free per-lane conditional stores), plus matching legacy `66 0F 38 01..0B`.
+      - **VEX Map 3 & Legacy SSE4.1/4.2**: `VINSERTPS`/`INSERTPS` (`21`), unfused bit-exact
+        `VDPPS`/`DPPS` (`40`) and `VDPPD`/`DPPD` (`41`), and `VPCMPISTRI` (`63`, sharing the
+        native NEON `EmitPcmpistriBody`).

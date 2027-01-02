@@ -1,0 +1,65 @@
+From e63c4d984a7be3befccf16d98a8b219d88e6a15b Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 22:23:16 +0700
+Subject: [PATCH] AuroraCsmAudioUsb: assert HDA RIRB batch-complete RINTFL IRQ
+ and support 24/32-bit PCM
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmAudioUsb.c | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/AuroraCsmAudioUsb.c b/AuroraCsmAudioUsb.c
+index d5e8318..4afccb4 100644
+--- a/AuroraCsmAudioUsb.c
++++ b/AuroraCsmAudioUsb.c
+@@ -364,6 +364,14 @@ HdaProcessCorb (
+     Steps++;
+   }
+ 
++  // Per Intel HDA 1.0a Sec 4.4.2.2, when CORB drains and pending RIRB responses
++  // remain below RINTCNT, the RIRB response interrupt timeout asserts RINTFL so
++  // IRQ-driven drivers (e.g., Windows 11 hdaudbus.sys with RINTCNT=0xC0) never stall.
++  if (S->RirbRespSinceIrq > 0u && (S->RirbCtl & 0x01u) != 0) {
++    S->RirbSts         |= 0x01u;  // RINTFL
++    S->RirbRespSinceIrq = 0u;
++  }
++
+   HdaUpdateIrq (S, Bus);
+ }
+ 
+@@ -861,14 +869,27 @@ CsmHdaTick (
+         if (Bus->DmaRead (Bus->Ctx, BufAddr + (CSM_U64)St->BdlOff, Step, PcmBytes)) {
+           CSM_U32  ChunkFrames = Step / FrameBytes;
+           S->TotalPcmFramesOut += ChunkFrames;
+-          if (Audio && Audio->AudioOutPcm && ChunkFrames > 0 && Bps == 2u) {
++          if (Audio && Audio->AudioOutPcm && ChunkFrames > 0) {
+             CSM_S16  Samples[512];
+             CSM_U32  TotalSamp = CSM_MIN (ChunkFrames * Chans, 512u);
+             CSM_U32  K;
+-            for (K = 0; K < TotalSamp; K++) {
+-              Samples[K] = (CSM_S16)CsmReadLe16 (PcmBytes + K * 2u);
++            if (Bps == 2u) {
++              for (K = 0; K < TotalSamp; K++) {
++                Samples[K] = (CSM_S16)CsmReadLe16 (PcmBytes + K * 2u);
++              }
++              Audio->AudioOutPcm (Audio->Ctx, Samples, TotalSamp / Chans, RateHz, Chans);
++            } else if (Bps == 4u) {
++              // HDA 1.0a Sec 3.7.1: 20/24/32-bit PCM samples are MSB-justified in 32-bit containers
++              for (K = 0; K < TotalSamp; K++) {
++                Samples[K] = (CSM_S16)((CSM_S32)CsmReadLe32 (PcmBytes + K * 4u) >> 16);
++              }
++              Audio->AudioOutPcm (Audio->Ctx, Samples, TotalSamp / Chans, RateHz, Chans);
++            } else if (Bps == 1u) {
++              for (K = 0; K < TotalSamp; K++) {
++                Samples[K] = (CSM_S16)((CSM_S32)(CSM_S8)PcmBytes[K] << 8);
++              }
++              Audio->AudioOutPcm (Audio->Ctx, Samples, TotalSamp / Chans, RateHz, Chans);
+             }
+-            Audio->AudioOutPcm (Audio->Ctx, Samples, TotalSamp / Chans, RateHz, Chans);
+           }
+         }
+       }
+-- 
+2.54.0 (Apple Git-157)
+
