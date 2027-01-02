@@ -1,4 +1,4 @@
-From e3bb3b6ac37cb64d07730e760d70b6590ce64297 Mon Sep 17 00:00:00 2001
+From 369d7fd590e734100d1dfbc66af92c9cfdab219f Mon Sep 17 00:00:00 2001
 From: Brick Project <hoang115@purdue.edu>
 Date: Wed, 30 Dec 2026 18:05:14 +0700
 Subject: [PATCH] AuroraCsm: expose IA32_ARCH_CAPABILITIES (RDCL_NO) and expand
@@ -87,7 +87,7 @@ index 9dd3acd..53cc48b 100644
      CSM_U64 M = S->KernHighL0Mask[w];
      if (M != 0ULL) {
 diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
-index 8469d98..540f9f9 100644
+index cca1034..946b41e 100644
 --- a/AuroraCsmJitA64.c
 +++ b/AuroraCsmJitA64.c
 @@ -76,7 +76,7 @@ _Static_assert(CSM_OFFSETOF(CSM_CPU_STATE, LapicIrrMaxVec) < 16380u, "LapicIrrMa
@@ -108,7 +108,7 @@ index 8469d98..540f9f9 100644
  #define JIT_RAS_MAX_DEPTH       16u
  #define JIT_CODE_ALIGN          16u
  #define JIT_MIN_FREE_BYTES      (JIT_STAGE_WORDS * 4u)
-@@ -7970,7 +7970,7 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -8841,7 +8841,7 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
    }
    if (!FoundEmpty) {
      Way = (CSM_U32)(Ctx->BlockRepl[Slot] & (JIT_BLOCK_WAYS - 1u));
@@ -118,10 +118,10 @@ index 8469d98..540f9f9 100644
  
    CSM_JIT_BLOCK *Blk = &Ctx->Blocks[Slot][Way];
 diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
-index 0d5b3d6..6945c60 100644
+index 6c22b92..40fdd7b 100644
 --- a/AuroraCsmMmu.c
 +++ b/AuroraCsmMmu.c
-@@ -4070,6 +4070,10 @@ CSM_U64 CsmReadMsr(CSM_MACHINE *M, CSM_U32 Msr, CSM_BOOL *Ok) {
+@@ -4082,6 +4082,10 @@ CSM_U64 CsmReadMsr(CSM_MACHINE *M, CSM_U32 Msr, CSM_BOOL *Ok) {
      case 0x0000003Au: return 0x0000000000000001ULL;  // IA32_FEATURE_CONTROL (locked, VMX off)
      case 0x0000008Bu: return 0x0000000100000000ULL;  // IA32_BIOS_SIGN_ID (ucode rev 1)
      case 0x000000FEu: return 0x0000000000000508ULL;  // IA32_MTRRCAP (VCNT=8, FIX=1, WC=1)
@@ -132,7 +132,7 @@ index 0d5b3d6..6945c60 100644
      case 0x00000174u: return Cpu->MsrSysenterCs;
      case 0x00000175u: return Cpu->MsrSysenterEsp;
      case 0x00000176u: return Cpu->MsrSysenterEip;
-@@ -4288,6 +4292,13 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+@@ -4300,6 +4304,13 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
        A = 0x00000004u;  // ARAT (Always-Running APIC Timer)
        break;
  

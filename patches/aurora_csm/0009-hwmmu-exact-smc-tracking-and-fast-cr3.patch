@@ -1,8 +1,8 @@
-From ac871d3d8b3b14843823c78469ebcb4594e1bfad Mon Sep 17 00:00:00 2001
+From a799c692e0354b1443abf1828a51502ca23edb41 Mon Sep 17 00:00:00 2001
 From: Khoi Hoang <hoang115@purdue.edu>
-Date: Thu, 31 Dec 2026 14:04:31 +0700
-Subject: [PATCH 1/2] AuroraCsm: surgical HWMMU SMC revocation, O(dirty) CR3
- bloom clear, 32-page prefill, and SMP ring lock
+Date: Sat, 2 Jan 2027 09:27:20 +0700
+Subject: [PATCH] AuroraCsm: exact HWMMU SMC tracking, fast CR3 clear, and 4K
+ ExTable
 
 Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
 ---
@@ -496,7 +496,7 @@ index 53cc48b..f59374d 100644
    }
  #endif
 diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
-index ea1512f..1933325 100644
+index 144a4e6..eb85cbe 100644
 --- a/AuroraCsmJitA64.c
 +++ b/AuroraCsmJitA64.c
 @@ -468,9 +468,13 @@ static void JitMarkCodePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
@@ -516,10 +516,10 @@ index ea1512f..1933325 100644
      // Invalidate current vCPU's TlbWrite & writable HWMMU entries aliasing this physical page
      CSM_CPU_STATE *Cpu = CsmCurCpu(M);
 diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
-index 6eb4a0e..a760d5f 100644
+index 18b1f24..b76e993 100644
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -837,7 +837,8 @@ typedef struct CSM_MACHINE {
+@@ -875,7 +875,8 @@ typedef struct CSM_MACHINE {
    CSM_U32           DevLockDepth;
    volatile CSM_U32  SmcGlobalGen;    // Bumped on cross-vCPU SMC page invalidation
    volatile CSM_U32  CodePageMarkGen; // Bumped when any vCPU marks a new code page

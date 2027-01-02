@@ -1,0 +1,60 @@
+From 9a2a71149cd501e4498f4f6309b6694916d27f37 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 09:21:37 +0700
+Subject: [PATCH] AuroraCsm: add 16-bit CMOVcc JIT support
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmJitA64.c | 13 +++++--------
+ 1 file changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 946b41e..7456d43 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -4793,21 +4793,18 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+       return JIT_INSN_TERM;
+     }
+ 
+-    // 0F 40..4F : CMOVcc r32/64, r/m32/64
++    // 0F 40..4F : CMOVcc r16/32/64, r/m16/32/64
+     if (Op2 >= 0x40u && Op2 <= 0x4Fu) {
+-      if (Has66 && !(E->Is64 && (Rex & 0x08u))) {
+-        return JIT_INSN_UNSUP;
+-      }
+       X86_MODRM M;
+       if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
+         return JIT_INSN_UNSUP;
+       }
+-      CSM_U32 OpSize  = ResolveOpSize(E->Is64, Rex, CSM_FALSE);
++      CSM_U32 OpSize  = ResolveOpSize(E->Is64, Rex, Has66);
+       CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
+ 
+       if (M.Mod == 3u) {
+         CSM_S32 A64Cc = JitTryMapNzcvToA64Cc(E->NzcvKind, Op2 & 0xFu);
+-        if (A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg) && JitIsPinnedGpr(E, M.Rm)) {
++        if (OpSize >= 4u && A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg) && JitIsPinnedGpr(E, M.Rm)) {
+           // Branchless direct pinned-GPR CSEL on live hardware NZCV!
+           CSM_U32 DstPin = kPinnedGpr[M.Reg & 15u];
+           CSM_U32 SrcPin = kPinnedGpr[M.Rm & 15u];
+@@ -4842,7 +4839,7 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+         EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, OpSize, CSM_FALSE);
+         EmitHostLoad(E, A64_X0, OpSize);
+         CSM_S32 A64Cc = JitTryMapNzcvToA64Cc(E->NzcvKind, Op2 & 0xFu);
+-        if (A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg)) {
++        if (OpSize >= 4u && A64Cc >= 0 && JitIsPinnedGpr(E, M.Reg)) {
+           // Under HW MMU (or X5 CSE hit!), NZCV is still live -> direct CSEL!
+           CSM_U32 DstPin = kPinnedGpr[M.Reg & 15u];
+           if (E->CcState == CC_ST_VIRTUAL && E->VirtCc.Valid &&
+@@ -7728,7 +7725,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+         Ok = CSM_TRUE;
+       } else if (Rep == 0u && Op2 >= 0xC8u && Op2 <= 0xCFu) {
+         Ok = CSM_TRUE;
+-      } else if (Rep == 0u && Op2 >= 0x40u && Op2 <= 0x4Fu && !(Has66 && !(Is64 && (Rex & 8u))) &&
++      } else if (Rep == 0u && Op2 >= 0x40u && Op2 <= 0x4Fu &&
+                  DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod)) {
+         Rd = JitCcReadMask(Op2 & 0xFu) | ((Mod.Mod != 3u) ? X86_FLAGS_OSZAPC : 0u);
+         UsesNzcv = CSM_TRUE;
+-- 
+2.54.0 (Apple Git-157)
+

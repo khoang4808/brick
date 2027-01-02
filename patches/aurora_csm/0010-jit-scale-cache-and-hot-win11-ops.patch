@@ -1,8 +1,8 @@
-From c1df6b82c99a1395764b872c100b57c44bbd6653 Mon Sep 17 00:00:00 2001
+From 059e179356b8b2ac394dfbec9f1a711a7902e360 Mon Sep 17 00:00:00 2001
 From: Khoi Hoang <hoang115@purdue.edu>
-Date: Thu, 31 Dec 2026 14:08:32 +0700
-Subject: [PATCH 2/2] AuroraCsm: 524K 8-way JIT cache, 126MiB caches,
- STI/LOCK-8b/ADC-SBB-8-16b/PCMPISTRI JIT
+Date: Sat, 2 Jan 2027 09:27:27 +0700
+Subject: [PATCH] AuroraCsm: scale JIT to 524K/126MiB, add
+ STI/LOCK8/ADC8-16/PCMPISTRI JIT, and lock-free PM_TMR/HPET
 
 Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
 ---
@@ -35,7 +35,7 @@ index 36c1df4..a40ed08 100644
      }
    }
 diff --git a/AuroraCsmDevices.c b/AuroraCsmDevices.c
-index bba450f..e6d2aee 100644
+index dc5d570..0316940 100644
 --- a/AuroraCsmDevices.c
 +++ b/AuroraCsmDevices.c
 @@ -108,6 +108,10 @@ PicUpdateCascade (
@@ -83,7 +83,7 @@ index bba450f..e6d2aee 100644
    CsmDevLock (M);
    V = HpetReadReg64 (M, Off & ~7u);
    CsmDevUnlock (M);
-@@ -3842,6 +3866,16 @@ CsmIoRead (
+@@ -4108,6 +4132,16 @@ CsmIoRead (
    if (!M) {
      return 0xFFFFFFFFu;
    }
@@ -101,7 +101,7 @@ index bba450f..e6d2aee 100644
    Val = CsmIoReadUnlocked (M, Port, Size);
    CsmDevUnlock (M);
 diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
-index 1933325..aee4c54 100644
+index eb85cbe..8bed884 100644
 --- a/AuroraCsmJitA64.c
 +++ b/AuroraCsmJitA64.c
 @@ -72,6 +72,7 @@ _Static_assert(CSM_OFFSETOF(CSM_CPU_STATE, TscOffset) < 32760u, "TscOffset offse
@@ -164,7 +164,7 @@ index 1933325..aee4c54 100644
  #if CSM_JIT_AARCH64
  typedef enum {
    FIX_B     = 0,
-@@ -1290,29 +1294,64 @@ static void EmitBailIfUnaligned(JIT_EMIT *E, CSM_U32 AddrReg, CSM_U32 AlignBytes
+@@ -1369,29 +1373,64 @@ static void EmitBailIfUnaligned(JIT_EMIT *E, CSM_U32 AddrReg, CSM_U32 AlignBytes
    EmitBailIfNonZero(E, CSM_FALSE, A64_X4);
  }
  
@@ -238,7 +238,7 @@ index 1933325..aee4c54 100644
        return Blk;
      }
    }
-@@ -1390,9 +1429,9 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+@@ -1469,9 +1508,9 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
        DirectTarget = E->BlockDstCode; // Self-loop -> 1-cycle branch to top of block!
      } else if (E->Ctx) {
        CSM_U64 TPhys = E->BlockPhysPage | (TargetRip & 0xFFFULL);
@@ -250,7 +250,7 @@ index 1933325..aee4c54 100644
        }
      }
    } else if (E->Ctx) {
-@@ -2000,10 +2039,54 @@ static void EmitAluOpEx(JIT_EMIT *E, CSM_U32 AluOp, CSM_U32 Size,
+@@ -2079,10 +2118,54 @@ static void EmitAluOpEx(JIT_EMIT *E, CSM_U32 AluOp, CSM_U32 Size,
    CSM_BOOL Is64      = (Size == 8u);
    CSM_BOOL NeedFlags = ((E->LiveFlags & X86_FLAGS_OSZAPC) != 0u);
  
@@ -307,7 +307,7 @@ index 1933325..aee4c54 100644
      if (AluOp == 2u) {
        EmitCmpImm12(E, CSM_FALSE, A64_X2, 1u);        // ARM C=1 iff CF==1
        EmitAdcs(E, Is64, ResReg, AReg, BReg);
-@@ -4553,6 +4636,119 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -4624,6 +4707,119 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
            *InsnLenOut = Pos;
            return JIT_INSN_CONT;
          }
@@ -427,7 +427,7 @@ index 1933325..aee4c54 100644
        }
  
        // F3 0F D6 (MOVQ2DQ xmm, mm) & F2 0F D6 (MOVDQ2Q mm, xmm)
-@@ -6120,10 +6316,11 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -6263,10 +6459,11 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
      }
    }
  
@@ -442,7 +442,7 @@ index 1933325..aee4c54 100644
      if (!LockOk) {
        return JIT_INSN_UNSUP;
      }
-@@ -6136,6 +6333,22 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -6279,6 +6476,22 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
      return JIT_INSN_CONT;
    }
  
@@ -465,7 +465,7 @@ index 1933325..aee4c54 100644
    // 0xFC (CLD), 0xFD (STD), 0xF8 (CLC), 0xF9 (STC), 0xF5 (CMC) — 25M+ hits!
    if (Op == 0xFCu || Op == 0xFDu || Op == 0xF8u || Op == 0xF9u || Op == 0xF5u) {
      if (Op == 0xFCu) {
-@@ -6908,9 +7121,6 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7051,9 +7264,6 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
      CSM_U32 AluOp = (CSM_U32)(Op >> 3);
      CSM_U32 SubOp = (CSM_U32)(Op & 7u);
      CSM_U32 Size  = ((SubOp & 1u) == 0u) ? 1u : ResolveOpSize(E->Is64, Rex, Has66);
@@ -475,7 +475,7 @@ index 1933325..aee4c54 100644
      CSM_BOOL IsCmp = (AluOp == 7u);
  
      if (SubOp == 4u || SubOp == 5u) {
-@@ -7032,15 +7242,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7175,15 +7385,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
          }
        } else {
          // Fault-atomic RMW (with SMP-safe LDAXR/STLXR loop when LOCK!)
@@ -495,7 +495,7 @@ index 1933325..aee4c54 100644
            if (AluOp == 2u || AluOp == 3u) EmitEnsureFlagsClean(E);
            if (!E->TsoActive) EmitDmbIsh(E);
            CSM_U32 LoopTop = E->Pos;
-@@ -7074,9 +7285,6 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7217,9 +7428,6 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
      }
      CSM_U32 AluOp = (CSM_U32)(M.Reg & 7u);
      CSM_U32 Size  = (Op == 0x80u) ? 1u : ResolveOpSize(E->Is64, Rex, Has66);
@@ -505,7 +505,7 @@ index 1933325..aee4c54 100644
      CSM_U32 ImmSize = (Op == 0x80u || Op == 0x83u) ? 1u : ((Size == 8u) ? 4u : Size);
      if (Pos + ImmSize > MaxLen) return JIT_INSN_UNSUP;
      CSM_U64 Imm;
-@@ -7109,15 +7317,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7252,15 +7460,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
          }
        }
      } else {
@@ -525,7 +525,7 @@ index 1933325..aee4c54 100644
          if (AluOp == 2u || AluOp == 3u) EmitEnsureFlagsClean(E);
          if (!E->TsoActive) EmitDmbIsh(E);
          CSM_U32 LoopTop = E->Pos;
-@@ -7784,13 +7993,13 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7927,13 +8136,13 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
        CSM_BOOL Is64Op = (Size == 8u);
  
        if (HasLock) {
@@ -542,7 +542,7 @@ index 1933325..aee4c54 100644
          if (!E->TsoActive) EmitDmbIsh(E);
          CSM_U32 LoopTop = E->Pos;
          EmitLdaxr(E, SzCode, A64_X0, A64_X5);
-@@ -7803,8 +8012,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -7946,8 +8155,16 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
            CSM_BOOL DummyPrevCf = CSM_FALSE;
            JitPreserveCfForIncDec(E, CSM_FALSE, &DummyPrevCf);
            EmitMovImm32(E, A64_X1, 1u);
@@ -561,7 +561,7 @@ index 1933325..aee4c54 100644
            EmitDeferCc(E, IsDec ? CC_OP_DEC : CC_OP_INC, Size, A64_X3, A64_X0, A64_X1);
            E->NzcvKind = NZCV_INCDEC;
          }
-@@ -8199,9 +8416,9 @@ static CSM_BOOL JitBuildRuntimeStubs(CSM_MACHINE *M, CSM_JIT_CTX *Ctx) {
+@@ -8350,9 +8567,9 @@ static CSM_BOOL JitBuildRuntimeStubs(CSM_MACHINE *M, CSM_JIT_CTX *Ctx) {
    CSM_U32 BrBudget = Em->Pos;
    EmitBCondRel(Em, A64_CC_LE, 0);
  
@@ -574,7 +574,7 @@ index 1933325..aee4c54 100644
  
    // X3 = &Ctx->FastMap[X2] (FastMap is at offset 32, entry size 32)
    EmitAddImm12(Em, CSM_TRUE, CSM_FALSE, A64_X3, A64_X20, (CSM_U32)CSM_OFFSETOF(CSM_JIT_CTX, FastMap), CSM_FALSE);
-@@ -8330,6 +8547,9 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+@@ -8486,6 +8703,9 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
        Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
      } else if (Op == 0x98u || Op == 0x99u || Op == 0xFCu || Op == 0xFDu) {
        if (Op >= 0xFCu || !Has66) Ok = CSM_TRUE;
@@ -584,7 +584,7 @@ index 1933325..aee4c54 100644
      } else if (Op == 0xF8u || Op == 0xF9u) {
        Wr = X86_FLAG_CF; Ok = CSM_TRUE;
      } else if (Op == 0xF5u) {
-@@ -8366,7 +8586,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+@@ -8522,7 +8742,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
        CSM_U32 Alu = (CSM_U32)(Op >> 3);
        CSM_U32 Sub = (CSM_U32)(Op & 7u);
        CSM_U32 Sz  = ((Sub & 1u) == 0u) ? 1u : ResolveOpSize(Is64, Rex, Has66);
@@ -593,7 +593,7 @@ index 1933325..aee4c54 100644
          CSM_U32 BaseRd = (Alu == 2u || Alu == 3u) ? X86_FLAG_CF : 0u;
          if (Sub == 4u || Sub == 5u) {
            CSM_U32 ImmSz = (Sz == 8u) ? 4u : Sz;
-@@ -8381,7 +8601,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+@@ -8537,7 +8757,7 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
        if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod)) {
          CSM_U32 Alu = (CSM_U32)(Mod.Reg & 7u);
          CSM_U32 Sz  = (Op == 0x80u) ? 1u : ResolveOpSize(Is64, Rex, Has66);
@@ -602,7 +602,7 @@ index 1933325..aee4c54 100644
            CSM_U32 ImmSz = (Op == 0x80u || Op == 0x83u) ? 1u : ((Sz == 8u) ? 4u : Sz);
            if (Pos + ImmSz <= MaxLen) {
              Pos += ImmSz;
-@@ -8984,8 +9204,22 @@ static void JitUnpatchCrossChains(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_
+@@ -9198,8 +9418,22 @@ static void JitUnpatchCrossChains(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_
      CSM_U32 *Ptr = Arr[i].PatchPtr;
      if (Ptr != NULL) {
        *Ptr = Arr[i].OrigWord;
@@ -626,7 +626,7 @@ index 1933325..aee4c54 100644
    }
    if (M->Host.JitWriteProtect) {
      M->Host.JitWriteProtect(CSM_FALSE);
-@@ -9032,16 +9266,19 @@ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *Pa
+@@ -9246,16 +9480,19 @@ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *Pa
    }
  }
  
@@ -651,7 +651,7 @@ index 1933325..aee4c54 100644
        CSM_S64 DeltaWords = DeltaBytes >> 2;
        if (DeltaWords >= -33554432LL && DeltaWords <= 33554431LL) {
          CSM_U32 Word = (*PatchPtr & 0xFC000000u) | ((CSM_U32)DeltaWords & 0x03FFFFFFu);
-@@ -9053,8 +9290,8 @@ static void JitPatchDirectChain(CSM_MACHINE *M, CSM_JIT_BLOCK *PrevBlk, const CS
+@@ -9267,8 +9504,8 @@ static void JitPatchDirectChain(CSM_MACHINE *M, CSM_JIT_BLOCK *PrevBlk, const CS
          if (M->Host.JitWriteProtect) {
            M->Host.JitWriteProtect(CSM_FALSE);
          }
@@ -662,7 +662,7 @@ index 1933325..aee4c54 100644
        }
      }
    }
-@@ -9069,7 +9306,8 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -9283,7 +9520,8 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
                                          CSM_U32 KeyFlags, CSM_BOOL Is64, CSM_BOOL Cpl3,
                                          CSM_BOOL TsoActive, CSM_BOOL SseReady, CSM_U32 Slot,
                                          CSM_U16 PageGen2Slot, CSM_U32 StartPageGen2,
@@ -672,7 +672,7 @@ index 1933325..aee4c54 100644
    // Ensure space in CodeCache (and ExTable when HW MMU active) BEFORE resolving direct branches!
    if (Ctx->CodeUsed + JIT_MIN_FREE_BYTES > Ctx->CodeCap ||
        (Ctx->HwMmuActive && Ctx->ExCount + JIT_MAX_HW_EX > Ctx->ExCap)) {
-@@ -9622,33 +9860,44 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -9847,33 +10085,44 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
      return NULL;
    }
  
@@ -726,7 +726,7 @@ index 1933325..aee4c54 100644
    Blk->KeyFlags      = KeyFlags;
    Blk->GlobalGen     = Ctx->GlobalGen;
    Blk->PageGen       = StartPageGen;
-@@ -9656,14 +9905,16 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -9881,14 +10130,16 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
    Blk->Valid         = 1u;
    Blk->ChainCount    = 0u;
    Blk->CrossIsGlobal = CrossIsGlobal;
@@ -745,7 +745,7 @@ index 1933325..aee4c54 100644
        Blk->ChainCount++;
      } else if (De->PreChainCrossGlobal && Ctx->GlobalCrossCount < JIT_MAX_CROSS_CHAINS) {
        Ctx->GlobalCrossChains[Ctx->GlobalCrossCount].PatchPtr = (CSM_U32 *)DstCode + De->PatchWordIdx;
-@@ -10198,7 +10449,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10427,7 +10678,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
      Ctx->CurTlbGlobalGen = Cpu->TlbGlobalGen;
  
      CSM_U32 Slot = JitBlockSlot(PhysRip, LinearRip, KeyFlags);
@@ -754,7 +754,7 @@ index 1933325..aee4c54 100644
  
      if (!Blk) {
        CSM_BOOL CodeIsRam = (CodePtr != NULL);
-@@ -10220,7 +10471,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10449,7 +10700,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
        CSM_U32 GenBefore = Ctx->GlobalGen;
        Blk = JitTranslateBlock(M, Ctx, LinearRip, PhysRip, PhysPage,
                                CodePtr, PageRem, CodeIsRam, KeyFlags, Is64, Cpl3, TsoActive, SseReady, Slot,
@@ -763,7 +763,7 @@ index 1933325..aee4c54 100644
        if (Ctx->GlobalGen != GenBefore) {
          PrevBlk = NULL;
          Ctx->LastPatchPtr = 0ULL;
-@@ -10299,7 +10550,8 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10528,7 +10779,8 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
              Blk = JitTranslateBlock(M, Ctx, LinearRip, PhysRip, PhysPage,
                                      CrossBuf, 15u, CSM_FALSE, KeyFlags, Is64, Cpl3,
                                      TsoActive, SseReady, Slot,
@@ -773,7 +773,7 @@ index 1933325..aee4c54 100644
              if (Ctx->GlobalGen != GenBefore2) {
                PrevBlk = NULL;
                Ctx->LastPatchPtr = 0ULL;
-@@ -10326,11 +10578,12 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10555,11 +10807,12 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
  
      // Hot-patch previous block's same-page or cross-page direct exit!
      // Never permanently same-page-chain into a cross-page straddling block (its page 2 can remap!).
@@ -788,7 +788,7 @@ index 1933325..aee4c54 100644
        Ctx->LastPatchPtr = 0ULL;
      } else if (Ctx->LastPatchPtr != 0ULL && Ctx->LastPatchRip == LinearRip &&
                 Ctx->LastBurstKeyFlags == KeyFlags) {
-@@ -10344,7 +10597,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10573,7 +10826,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
          CSM_U64 CodeHi  = (CSM_U64)(CSM_SIZE)(Ctx->CodeBase + Ctx->CodeUsed);
          if (PtrAddr >= CodeLo && PtrAddr + 4ULL <= CodeHi) {
            CSM_U32 OrigWord = *PatchPtr;
@@ -797,7 +797,7 @@ index 1933325..aee4c54 100644
            if ((OrigWord & 0x7C000000u) == 0x14000000u &&
                DeltaWords >= -33554432LL && DeltaWords <= 33554431LL) {
              CSM_U32 Word = (OrigWord & 0xFC000000u) | ((CSM_U32)DeltaWords & 0x03FFFFFFu);
-@@ -10358,7 +10611,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10587,7 +10840,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
                   ((IsGlobalPage && (!TargetCrossPage || Blk->CrossIsGlobal)) ||
                    ((KeyFlags & CSM_MODE_PG) == 0u))) {
          // Persistent Global (PTE_G=1) or flat non-paged cross-page direct chain!
@@ -806,7 +806,7 @@ index 1933325..aee4c54 100644
        }
      } else {
        Ctx->LastPatchPtr = 0ULL;
-@@ -10370,7 +10623,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10599,7 +10852,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
      CSM_U32 FIdx = JitFastHash(LinearRip);
      Ctx->FastMap[FIdx].LinearRip  = LinearRip;
      Ctx->FastMap[FIdx].KeyGen     = FastIsGlobal ? GlobalKeyGen : ActiveKeyGen;
@@ -815,7 +815,7 @@ index 1933325..aee4c54 100644
      CSM_U32 BIdx = (CSM_U32)((LinearRip >> 12) & 0xFFFFu);
      Cpu->ExecVaBloom[BIdx >> 6] |= (1ULL << (BIdx & 63u));
      Cpu->ExecVaBloomDirty = CSM_TRUE;
-@@ -10395,7 +10648,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10624,7 +10877,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
        CsmHwMmuPrepareRun(M, Cpu, Cpl3);
      }
      Ctx->LastBurstKeyFlags = KeyFlags;

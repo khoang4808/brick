@@ -86,7 +86,7 @@ all: $(BUILD_DIR)/brick-guest.bin $(BUILD_DIR)/libbrick.a $(BUILD_DIR)/brick
 
 aurora-src: $(AURORA_STAMP)
 
-$(AURORA_STAMP): $(wildcard $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h) $(AURORA_PATCHES)
+$(AURORA_STAMP): $(wildcard $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h $(AURORA_UPSTREAM)/*.inc) $(AURORA_PATCHES)
 	@if [ ! -f "$(AURORA_UPSTREAM)/AuroraCsmCore.c" ]; then \
 		echo "Error: AuroraCsm submodule not initialized."; \
 		echo "Run: git submodule update --init third_party/mu"; \
@@ -94,7 +94,7 @@ $(AURORA_STAMP): $(wildcard $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h) $(AUR
 	fi
 	@rm -rf $(AURORA_SRC).tmp
 	@mkdir -p $(AURORA_SRC).tmp $(AURORA_SRC)
-	@cp $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h $(AURORA_SRC).tmp/
+	@cp $(AURORA_UPSTREAM)/*.c $(AURORA_UPSTREAM)/*.h $(AURORA_UPSTREAM)/*.inc $(AURORA_SRC).tmp/
 	@for p in $(AURORA_PATCHES); do \
 		echo "  PATCH  $$p"; \
 		patch -p1 -d $(AURORA_SRC).tmp --batch --forward --silent -r - < "$$p" || exit 1; \

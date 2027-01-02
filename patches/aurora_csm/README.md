@@ -2,8 +2,11 @@
 
 Brick pins upstream `AuroraCsm` via the shallow git submodule at `third_party/mu`
 (`https://github.com/aurora-silicon/mu.git`, pinned to commit
-`449acaddf7f5741ae86060d55ff71dd26f4c974b`,
-`Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/`, license `BSD-2-Clause-Patent`).
+`63c114a126ffb70a4dd19c58a75d2da78100a77c`,
+`Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/`, license `BSD-2-Clause-Patent`),
+which includes pinned `XMM0..XMM15` in `V16..V31`, SSE2/SSE3 NEON JIT lowering, the SMP
+`JitShouldBreakForIrq` fix, VGA BAR2 DISPI/WDDM/VSync/G7_ACCEL2D hooks, and NT6 PS/2
+wheel probing with atomic packet enqueue.
 
 During `make`, the pristine submodule files are staged into `build/aurora_csm_src/`
 and patched in lexical order using the patches in this directory, keeping
@@ -39,12 +42,10 @@ and patched in lexical order using the patches in this directory, keeping
      pools (32 MiB arena, 1.57M ExTable entries, 16K non-global kernel PTE slots), 4-way JIT
      block associativity (128K blocks/vCPU), and 96 MiB BSP / 64 MiB AP JIT caches.
 
-5. **`0005-jit-sse2-integer-shifts-unpack-and-cmov16.patch`**
-   - Adds native AArch64 NEON JIT fast paths (plus flag-liveness prescanning) for hot Windows 11
-     SSE2/SHA-256/WARP/DWM opcodes: `MOVNTPS`/`MOVNTPD`, `MOVHLPS`/`MOVLPS`/`MOVLPD`/`MOVLHPS`/
-     `MOVHPS`/`MOVHPD`, `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PCMPEQB/W/D`, `PCMPGTB/W/D`, `PMULLW`,
-     `PUNPCKL*/H*`, `PSRLW/D/Q`, `PSRAW/D`, `PSLLW/D/Q`, `PSRLDQ`/`PSLLDQ`, `PSHUFD`, `SHUFPS`,
-     and 16-bit `CMOVcc`.
+5. **`0005-jit-cmov16.patch`**
+   - Adds 16-bit `CMOVcc` (`66 0F 40..4F`) JIT lowering and flag-liveness prescan support
+     (the SSE2 integer/shift/unpack/shuffle ops previously in patch 0005 were upstreamed in
+     `d8cd191673` on top of pinned `XMM0..XMM15`).
 
 6. **`0006-jit-cross-page-and-hot-scalar-ops.patch`**
    - Adds non-faulting cross-4 KiB-page straddling instruction fetch and translation in
@@ -57,22 +58,20 @@ and patched in lexical order using the patches in this directory, keeping
      (`F2 0F 38 F0/F1`), `PUSHFQ`/`PUSHFD` (`0x9C`), and multi-byte NOPs including CET
      `RDSSP`/`ENDBR64` (`0F 18..1F`).
 
-7. **`0007-jit-sse41-fp-minmax-cmp-pack-and-mmx.patch`**
-   - Adds native AArch64 NEON JIT fast paths for hot Windows 11 OOBE/WARP/DWM/DirectWrite
-     SIMD & 64-bit MMX instructions (verified 169/169 bit-exact against the interpreter):
-     - **SSE4.1 / SSSE3**: `PINSRB/W/D/Q`, `PEXTRB/W/D/Q`, `EXTRACTPS`, `PMULDQ`, `PMULLD`,
-       `PMOVZX*`/`PMOVSX*`, `PMIN*`/`PMAX*`, `PSHUFB`, `PABSB/W/D`, `PACKUSDW`, `PCMPEQQ`,
-       `PCMPGTQ`, `PBLENDVB`/`BLENDVPS`/`BLENDVPD`, `BLENDPS`/`BLENDPD`/`PBLENDW`, `PALIGNR`,
-       `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD`, `PTEST`, `MOVNTDQA`.
-     - **SSE1 / SSE2**: exact-NaN `MINPS`/`MAXPS`/`MINPD`/`MAXPD`/`MINSS`/`MAXSS`/`MINSD`/`MAXSD`,
-       all 8 `CMPPS`/`CMPPD`/`CMPSS`/`CMPSD` predicates, `PACKSSWB`/`PACKUSWB`/`PACKSSDW`,
-       `PMADDWD`, `PMULHW`/`PMULHUW`/`PMULUDQ`, `PSADBW`, `PMOVMSKB`, `MOVMSKPS`/`MOVMSKPD`,
-       `PSHUFLW`/`PSHUFHW`, `SHUFPD`, `CVTDQ2PD`, variable-count `PSRL`/`PSRA`/`PSLL`,
-       saturated `PADDUS*`/`PSUBUS*`/`PADDS*`/`PSUBS*`, `PAVGB`/`PAVGW`, `PMINUB`/`PMAXUB`/`PMINSW`/`PMAXSW`.
+7. **`0007-jit-sse41-ssse3-and-mmx.patch`**
+   - Adds native AArch64 NEON JIT fast paths on pinned `XMM0..XMM15` (`V16..V31`) for hot
+     Windows 11 WARP/DWM/DirectWrite SSSE3, SSE4.1, and 64-bit MMX instructions (the SSE1/SSE2
+     FP/pack/mul/shift ops previously in patch 0007 were upstreamed in `d8cd191673`):
+     - **SSE4.1 / SSSE3**: `PINSRB/D/Q`, `PEXTRB/W/D/Q`, `EXTRACTPS`, `PMULDQ`, `PMULLD`,
+       `PMOVZX*`/`PMOVSX*`, `PMIN*`/`PMAX*` (`SB`/`SD`/`UW`/`UD`), `PSHUFB`, `PABSB/W/D`,
+       `PACKUSDW`, `PCMPEQQ`, `PCMPGTQ`, `PBLENDVB`/`BLENDVPS`/`BLENDVPD`,
+       `BLENDPS`/`BLENDPD`/`PBLENDW`, `PALIGNR`, `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD`,
+       `PTEST`, `MOVNTDQA`.
      - **64-bit MMX** & `MOV r/m, Sreg` (`0x8C`): `MOVQ`/`MOVD`, `MOVQ2DQ`/`MOVDQ2Q`, `EMMS`,
        `PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PAND/PANDN/POR/PXOR`, `PCMPEQ*/PCMPGT*`, `PUNPCKL*/H*`,
        `PACK*`, `PMULLW`/`PMULHW`/`PMULHUW`/`PMADDWD`/`PMULUDQ`, `PMIN*`/`PMAX*`, `PAVG*`,
-       `PSHUFW`, `PSHUFB`, `PMOVMSKB`, and immediate/register `PSRL`/`PSRA`/`PSLL`.
+       `PSHUFW`, `PSHUFB`, `PMOVMSKB`, `PINSRW`/`PEXTRW`, and immediate/variable `PSRL`/`PSRA`/`PSLL`
+       (with zero-`NZCV`-clobber NEON `UQXTN`+`UMIN` shift-count saturation).
 
 8. **`0008-jit-fix-zero-idiom-cmp-wzr-and-nzcv-hygiene.patch`**
    - Fixes a critical upstream `AuroraCsmJitA64.c` bug in `EmitAluDirectRegReg()` where the
@@ -83,9 +82,10 @@ and patched in lexical order using the patches in this directory, keeping
      (`0x8000FFFF`) and repeatedly crash `dwm.exe` on mouse movement. Fixed by emitting
      `EmitCmpReg(E, FALSE, A64_XZR, A64_XZR)` (`SUBS WZR, WZR, WZR`), which unconditionally
      sets `N=0, Z=1, C=1, V=0`.
-   - Replaces the `ROUNDPS`/`PD`/`SS`/`SD` MXCSR rounding-mode `TST`+`B.NE` bail with
-     `UBFX`+`CBNZ` so live `NZCV` is never clobbered, and calls `JitDiscardVirtCc(E)` when
-     `POPCNT` or `PTEST` flags are dead.
+   - Replaces MXCSR rounding-mode `TST`+`B.NE` bails (`CVTSD2SI`/`CVTSS2SI`, `CVTPS2DQ`,
+     `CVTPD2DQ`) with `UBFX`+`CBNZ`, replaces the SSE variable-shift `CMP X0, #64; CSEL` clamp
+     with NEON `UQXTN`+`UMIN` so live `NZCV` is never clobbered, and calls `JitDiscardVirtCc(E)`
+     when `POPCNT` or `PTEST` flags are dead.
 
 9. **`0009-hwmmu-exact-smc-tracking-and-fast-cr3.patch`**
    - Eliminates 1 GiB modulo aliasing in `AuroraCsmHwMmu.c`'s SMC write-tracking bloom filter

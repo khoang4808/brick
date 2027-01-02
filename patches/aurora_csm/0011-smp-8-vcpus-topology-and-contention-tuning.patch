@@ -1,8 +1,8 @@
-From 02eb2ac96107e992fd16029b3fae1416018ee109 Mon Sep 17 00:00:00 2001
+From f7c69c97cad2835a04e34fc1826293ae17a177bc Mon Sep 17 00:00:00 2001
 From: Khoi Hoang <hoang115@purdue.edu>
-Date: Thu, 31 Dec 2026 14:24:23 +0700
-Subject: [PATCH] AuroraCsm: scale SMP to 8 vCPUs, fix CPUID 0x01/0x0B
- topology, hybrid halt-poll, and reduce DevLock contention
+Date: Sat, 2 Jan 2027 09:27:39 +0700
+Subject: [PATCH] AuroraCsm: scale SMP to 8 vCPUs with fixed CPUID topology,
+ lazy arenas, and contention tuning
 
 Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
 ---
@@ -130,7 +130,7 @@ index a40ed08..3bd8006 100644
        if (M->JitEnabled && Ap->Jit) {
          CsmJitRunBurst(M, kApBurstInsns);
 diff --git a/AuroraCsmDevices.c b/AuroraCsmDevices.c
-index e6d2aee..5cd0dae 100644
+index 0316940..ed50239 100644
 --- a/AuroraCsmDevices.c
 +++ b/AuroraCsmDevices.c
 @@ -566,22 +566,36 @@ LapicHighestBit256 (
@@ -210,7 +210,7 @@ index e6d2aee..5cd0dae 100644
            }
          }
        }
-@@ -4467,13 +4485,33 @@ CsmDevicesTick (
+@@ -4744,13 +4762,33 @@ CsmDevicesTick (
      return;
    }
  
@@ -262,7 +262,7 @@ index f59374d..3842efa 100644
  static volatile struct {
    CSM_U32  Valid;
 diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
-index aee4c54..7d93ab8 100644
+index 8bed884..1b70618 100644
 --- a/AuroraCsmJitA64.c
 +++ b/AuroraCsmJitA64.c
 @@ -380,7 +380,7 @@ _Static_assert(CSM_OFFSETOF(CSM_JIT_CTX, FastMap) == 128u, "FastMap must be at o
@@ -275,10 +275,10 @@ index aee4c54..7d93ab8 100644
  #endif
  
 diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
-index a760d5f..b42c44f 100644
+index b76e993..5b7f09b 100644
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -347,6 +347,8 @@ typedef struct {
+@@ -373,6 +373,8 @@ typedef struct {
  #define CSM_DRIVE_CDROM  0u   // Boot ISO (ATAPI CD-ROM / El Torito)
  #define CSM_DRIVE_HDD    1u   // Optional virtual SATA/IDE disk
  
@@ -287,7 +287,7 @@ index a760d5f..b42c44f 100644
  typedef struct {
    void     *Ctx;
    CSM_U64  (*GetDiskSize)(void *Ctx, CSM_U32 DriveId);
-@@ -367,10 +369,12 @@ typedef struct {
+@@ -393,10 +395,12 @@ typedef struct {
    void     (*FlushICache)(void *Addr, CSM_SIZE Bytes);
    void     (*JitWriteProtect)(CSM_BOOL WriteEnable);
    void     (*BspService)(void *Ctx);   // Optional BSP-only service hook (e.g. UEFI BlockIo proxy)
@@ -301,8 +301,8 @@ index a760d5f..b42c44f 100644
    CSM_SIZE HwMmuArenaBytes;
    // Optional post-boot peripherals & boot device priority (all zero-init safe!)
    CSM_NET_HOST_OPS   Net;
-@@ -386,8 +390,6 @@ typedef struct {
- #endif
+@@ -413,8 +417,6 @@ typedef struct {
+   CSM_U32            IdeIrqDelayUs;    // 0=assert legacy IDE INTRQ synchronously (default); else delay in microseconds
  } CSM_HOST_OPS;
  
 -#define CSM_MAX_VCPUS 4u
@@ -310,7 +310,7 @@ index a760d5f..b42c44f 100644
  typedef enum {
    CSM_AP_OFF       = 0,
    CSM_AP_WAIT_INIT = 1,
-@@ -840,6 +842,8 @@ typedef struct CSM_MACHINE {
+@@ -878,6 +880,8 @@ typedef struct CSM_MACHINE {
    volatile CSM_U32  SmcRingLock;     // Serializes concurrent SmcCodeMarkRing writers on SMP
    CSM_U64           SmcCodeMarkRing[256]; // Recently marked code PhysPages for peer SMP HWMMU sync
    volatile CSM_U32  BspPendingNmi;   // Pending NMI targeted at BSP
@@ -319,7 +319,7 @@ index a760d5f..b42c44f 100644
  
    // Bare-Metal EL1 Hardware MMU shared state (saved original UEFI EL1 regs for APs & teardown)
    CSM_BOOL          HwMmuEnabled;
-@@ -857,6 +861,7 @@ typedef struct CSM_ALIGNED(64) {
+@@ -895,6 +899,7 @@ typedef struct CSM_ALIGNED(64) {
    volatile CSM_U32 SipiVector;     // Pending SIPI vector (CS = Vec << 8, IP = 0)
    volatile CSM_U32 PendingNmi;
    volatile CSM_U32 HostOnline;     // 1 while host AP thread / PSCI core is active
@@ -328,10 +328,10 @@ index a760d5f..b42c44f 100644
  
  static inline CSM_AP_VCPU *CsmGetApVcpu(CSM_MACHINE *M, CSM_U32 VcpuId) {
 diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
-index 6945c60..404e323 100644
+index 40fdd7b..ed9bf79 100644
 --- a/AuroraCsmMmu.c
 +++ b/AuroraCsmMmu.c
-@@ -4239,10 +4239,11 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+@@ -4251,10 +4251,11 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
  
      case 0x00000001u: {
        CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
@@ -345,7 +345,7 @@ index 6945c60..404e323 100644
        // ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), POPCNT(23) -- x86-64-v2 (Win11 24H2!)
        C = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
        // EDX: FPU(0)..SSE2(26), plus HTT(28) when NumVcpus > 1 so OS reads EBX[23:16]!
-@@ -4309,7 +4310,7 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+@@ -4321,7 +4322,7 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
          C = (1u << 8) | 0u;
          D = ApicId;
        } else if (SubLeaf == 1u) {
@@ -355,7 +355,7 @@ index 6945c60..404e323 100644
          C = (2u << 8) | 1u;
          D = ApicId;
 diff --git a/AuroraCsmStorage.c b/AuroraCsmStorage.c
-index 977e130..3982896 100644
+index e5debfd..993e8fc 100644
 --- a/AuroraCsmStorage.c
 +++ b/AuroraCsmStorage.c
 @@ -1595,8 +1595,11 @@ CsmAhciWrite (

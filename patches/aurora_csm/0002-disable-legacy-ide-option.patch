@@ -1,4 +1,4 @@
-From d8901be9b3ce78594afbdbb8a1961f2d1b54d52d Mon Sep 17 00:00:00 2001
+From 5951268e9afddf9a456568db56e8e43f08b5a9e7 Mon Sep 17 00:00:00 2001
 From: Brick Project <hoang115@purdue.edu>
 Date: Wed, 30 Dec 2026 17:00:35 +0700
 Subject: [PATCH] AuroraCsm: add CSM_HOST_OPS.DisableIde to omit duplicate
@@ -17,10 +17,10 @@ controller.
  2 files changed, 29 insertions(+), 20 deletions(-)
 
 diff --git a/AuroraCsmDevices.c b/AuroraCsmDevices.c
-index 2635439..bba450f 100644
+index 4a30bdb..dc5d570 100644
 --- a/AuroraCsmDevices.c
 +++ b/AuroraCsmDevices.c
-@@ -3739,8 +3739,9 @@ CsmIoReadUnlocked (
+@@ -4005,8 +4005,9 @@ CsmIoReadUnlocked (
    }
  
    // Legacy PIIX3 IDE/ATAPI (Primary & Secondary)
@@ -32,7 +32,7 @@ index 2635439..bba450f 100644
    {
      return CsmIdeIoRead (M, Port, Size);
    }
-@@ -3790,9 +3791,11 @@ CsmIoReadUnlocked (
+@@ -4056,9 +4057,11 @@ CsmIoReadUnlocked (
    }
  
    // Bus Master IDE I/O (dynamic BAR4 of 00:01.1, default 0xC000-0xC00F)
@@ -47,7 +47,7 @@ index 2635439..bba450f 100644
    }
  
    // PIIX3 UHCI USB 1.1 I/O (BAR4 of 00:01.2, default 0xC040..0xC05F)
-@@ -3977,8 +3980,9 @@ CsmIoWriteUnlocked (
+@@ -4249,8 +4252,9 @@ CsmIoWriteUnlocked (
    }
  
    // Legacy PIIX3 IDE/ATAPI (Primary & Secondary)
@@ -59,7 +59,7 @@ index 2635439..bba450f 100644
    {
      CsmIdeIoWrite (M, Port, Size, Val);
      return;
-@@ -4034,10 +4038,12 @@ CsmIoWriteUnlocked (
+@@ -4306,10 +4310,12 @@ CsmIoWriteUnlocked (
    }
  
    // Bus Master IDE I/O
@@ -76,7 +76,7 @@ index 2635439..bba450f 100644
    }
  
    // PIIX3 UHCI USB 1.1 I/O (BAR4 of 00:01.2, default 0xC040..0xC05F)
-@@ -4242,15 +4248,17 @@ CsmDevicesInit (
+@@ -4514,15 +4520,17 @@ CsmDevicesInit (
    }
  
    // 00:01.1 Intel PIIX3 IDE (BAR4 = 0xC001 16B Bus Master I/O)
@@ -104,10 +104,10 @@ index 2635439..bba450f 100644
  
    // 00:01.2 Intel PIIX3 UHCI USB 1.1 (BAR4 = 0xC041 32B I/O, INTD# -> IRQ 11)
 diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
-index c144a8b..6eb4a0e 100644
+index 05ad711..18b1f24 100644
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -380,6 +380,7 @@ typedef struct {
+@@ -406,6 +406,7 @@ typedef struct {
    CSM_U8             DisablePxe;       // 0=PXE Option ROM & boot enabled (default), 1=disabled
    CSM_U8             DisableAudio;     // 0=ICH6 HDA + SB16/OPL2 enabled (default), 1=disabled
    CSM_U8             DisableUsb;       // 0=xHCI + UHCI enabled (default), 1=disabled

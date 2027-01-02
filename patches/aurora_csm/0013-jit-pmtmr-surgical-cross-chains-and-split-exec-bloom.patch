@@ -1,6 +1,6 @@
-From 393dabb0b3e460b79cd1a6dd954364a94be1b8c4 Mon Sep 17 00:00:00 2001
+From 630aed0725ad3be10a2902b184da80fbc7bc154d Mon Sep 17 00:00:00 2001
 From: Khoi Hoang <hoang115@purdue.edu>
-Date: Thu, 31 Dec 2026 14:57:08 +0700
+Date: Sat, 2 Jan 2027 09:28:15 +0700
 Subject: [PATCH] AuroraCsm: split 2-hash ExecBloom, surgical GlobalCrossChains
  SMC unpatch, and PM_TMR IN EAX,DX JIT
 
@@ -35,7 +35,7 @@ index a40c646..04a5b84 100644
      if (!CsmJitInitForVcpu(M, VcpuId, 126u * 1024u * 1024u) &&
          !CsmJitInitForVcpu(M, VcpuId, 64u * 1024u * 1024u)) {
 diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
-index 05ed6ce..1bc3285 100644
+index 0b2440a..5313013 100644
 --- a/AuroraCsmJitA64.c
 +++ b/AuroraCsmJitA64.c
 @@ -123,7 +123,8 @@ typedef struct CSM_ALIGNED(32) {
@@ -92,7 +92,7 @@ index 05ed6ce..1bc3285 100644
    CSM_U32       LastChainGlobalGen;
    CSM_U32       LastChainLocalGen;
    CSM_U32       LastBurstKeyFlags;
-@@ -1455,6 +1463,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+@@ -1534,6 +1542,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
    CSM_BOOL PreChainCrossGlobal = CSM_FALSE;
    CSM_BOOL PreChainCrossLocal  = CSM_FALSE;
    void    *DirectTarget        = NULL;
@@ -101,7 +101,7 @@ index 05ed6ce..1bc3285 100644
  
    if (SamePage) {
      if (TargetRip == E->BlockLinearRip) {
-@@ -1474,11 +1484,22 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+@@ -1553,11 +1563,22 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
        if ((Fe->KeyGen == E->Ctx->GlobalKeyGen || (IsFlatNoPg && Fe->KeyGen == E->Ctx->ActiveKeyGen)) &&
            (E->Ctx->GlobalCrossCount + E->DirectExitCount + 1u < JIT_MAX_CROSS_CHAINS)) {
          DirectTarget        = Fe->NativeCode;
@@ -124,7 +124,7 @@ index 05ed6ce..1bc3285 100644
    CSM_U32 PatchWIdx = E->Pos;
    if (DirectTarget != NULL) {
      if (IsCall) {
-@@ -1500,6 +1521,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
+@@ -1579,6 +1600,8 @@ static void EmitDirectExitEx(JIT_EMIT *E, CSM_U64 TargetRip, CSM_U32 InsnsDone,
    De->BudgetBrWordIdx     = BudgetBr;
    De->PatchWordIdx        = PatchWIdx;
    De->OrigColdDispWord    = 0u;
@@ -133,7 +133,7 @@ index 05ed6ce..1bc3285 100644
    De->DirectTarget        = DirectTarget;
    De->ExitVirtCc          = ExitVirtCc;
    De->SamePage            = SamePage;
-@@ -6542,6 +6565,24 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+@@ -6685,6 +6708,24 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
      }
    }
  
@@ -158,7 +158,7 @@ index 05ed6ce..1bc3285 100644
    // 0xFA : CLI (Ring 0 fast-path: clears IF bit 9 of X23 in 1 instruction — 512K+ hits!)
    if (Op == 0xFAu && !E->Cpl3) {
      EmitBfi(E, CSM_TRUE, A64_X23, A64_XZR, 9u, 1u);
-@@ -8673,22 +8714,32 @@ static CSM_BOOL JitBuildRuntimeStubs(CSM_MACHINE *M, CSM_JIT_CTX *Ctx) {
+@@ -8824,22 +8865,32 @@ static CSM_BOOL JitBuildRuntimeStubs(CSM_MACHINE *M, CSM_JIT_CTX *Ctx) {
    if (Aligned > Ctx->CodeCap) {
      return CSM_FALSE;
    }
@@ -199,7 +199,7 @@ index 05ed6ce..1bc3285 100644
    return CSM_TRUE;
  }
  
-@@ -9443,15 +9494,91 @@ static void JitUnpatchCrossChains(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_
+@@ -9657,15 +9708,91 @@ static void JitUnpatchCrossChains(CSM_MACHINE *M, CSM_JIT_CROSS_CHAIN *Arr, CSM_
    *CountPtr = 0u;
  }
  
@@ -296,7 +296,7 @@ index 05ed6ce..1bc3285 100644
      return;
    }
    CSM_U32 OrigWord = *PatchPtr;
-@@ -9467,8 +9594,10 @@ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *Pa
+@@ -9681,8 +9808,10 @@ static void JitPatchCrossChainSite(CSM_MACHINE *M, CSM_JIT_CTX *Ctx, CSM_U32 *Pa
    if (*CountPtr >= JIT_MAX_CROSS_CHAINS) {
      return;
    }
@@ -309,7 +309,7 @@ index 05ed6ce..1bc3285 100644
    (*CountPtr)++;
  
    CSM_U32 Word = (OrigWord & 0xFC000000u) | ((CSM_U32)DeltaWords & 0x03FFFFFFu);
-@@ -9525,6 +9654,10 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -9739,6 +9868,10 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
                                          CSM_U32 StartPageGen2,
                                          CSM_U8 CrossIsGlobal, CSM_U32 CrossTlbGen,
                                          CSM_U32 PhysPage2Idx) {
@@ -320,7 +320,7 @@ index 05ed6ce..1bc3285 100644
    // Ensure space in CodeCache (and ExTable when HW MMU active) BEFORE resolving direct branches!
    if (Ctx->CodeUsed + JIT_MIN_FREE_BYTES > Ctx->CodeCap ||
        (Ctx->HwMmuActive && Ctx->ExCount + JIT_MAX_HW_EX > Ctx->ExCap)) {
-@@ -10139,12 +10272,16 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+@@ -10364,12 +10497,16 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
        Blk->ChainTargetOff[Blk->ChainCount] = (CSM_U16)(De->TargetRip & 0xFFFu);
        Blk->ChainCount++;
      } else if (De->PreChainCrossGlobal && Ctx->GlobalCrossCount < JIT_MAX_CROSS_CHAINS) {
@@ -341,7 +341,7 @@ index 05ed6ce..1bc3285 100644
        Ctx->LocalCrossCount++;
      }
    }
-@@ -10326,6 +10463,23 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+@@ -10551,6 +10688,23 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
        CSM_U64 Diff  = (Est >= Ref) ? (Est - Ref) : (Ref - Est);
        if (Diff < 120000000ULL) { // Within 50ms -> exact same monotonic epoch!
          Ctx->TscCntvctScale = (CSM_U32)Scale;
@@ -365,7 +365,7 @@ index 05ed6ce..1bc3285 100644
        }
      }
    }
-@@ -10356,6 +10510,7 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+@@ -10581,6 +10735,7 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
    }
  #endif
  
@@ -373,7 +373,7 @@ index 05ed6ce..1bc3285 100644
    *JitSlot = Ctx;
    if (VcpuId == 0u) {
      M->JitEnabled = CSM_TRUE;
-@@ -10420,12 +10575,13 @@ void CsmJitInvalidateAll(CSM_MACHINE *M) {
+@@ -10645,12 +10800,13 @@ void CsmJitInvalidateAll(CSM_MACHINE *M) {
    if (!Ctx) {
      return;
    }
@@ -393,7 +393,7 @@ index 05ed6ce..1bc3285 100644
    // Always zero FastMap & clear ActiveKeyGen/GlobalKeyGen when resetting CodeUsed so
    // no stale pre-flush NativeCode pointer can ever be pre-chained or dispatched!
    CsmZeroMem(Ctx->FastMap, sizeof(Ctx->FastMap));
-@@ -10453,10 +10609,23 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
+@@ -10678,10 +10834,23 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
    if (JitPhysToCodeBit(M, PhysPage, &BitIdx)) {
      __atomic_fetch_and(&M->CodePageBmp[BitIdx >> 3], (CSM_U8)~(1u << (BitIdx & 7u)), __ATOMIC_RELEASE);
    }
@@ -419,7 +419,7 @@ index 05ed6ce..1bc3285 100644
    CSM_U32 W   = GenSlot >> 6;
    CSM_U64 Bit = 1ULL << (GenSlot & 63u);
    CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
-@@ -10472,7 +10641,6 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
+@@ -10697,7 +10866,6 @@ void CsmJitInvalidatePage(CSM_MACHINE *M, CSM_U64 PhysPage) {
        }
      }
    }
@@ -427,7 +427,7 @@ index 05ed6ce..1bc3285 100644
  }
  
  #if CSM_JIT_AARCH64
-@@ -10647,17 +10815,36 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -10876,17 +11044,36 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
                         (TsoActive ? 0x80u : 0u) |
                         (SseReady ? 0x100u : 0u);
  
@@ -471,7 +471,7 @@ index 05ed6ce..1bc3285 100644
      } else if (LocalSmc != Ctx->LastChainLocalSmc || Cpu->TlbGen != Ctx->LastChainLocalGen) {
        // MOV CR3 or user-space SMC: unpatch ONLY local chains; PTE_G=1 kernel chains stay 100% hot!
        JitUnpatchCrossChains(M, Ctx->LocalCrossChains, &Ctx->LocalCrossCount);
-@@ -10847,9 +11034,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -11076,9 +11263,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
        if (IsSamePagePatch && !TargetCrossPage) {
          // Permanent same-page direct patch (crucial for L_AfterCall & deep burst edges!)
          CSM_U64 PtrAddr = (CSM_U64)(CSM_SIZE)PatchPtr;
@@ -482,7 +482,7 @@ index 05ed6ce..1bc3285 100644
            CSM_U32 OrigWord = *PatchPtr;
            CSM_S64 DeltaWords = ((CSM_S64)(CSM_SIZE)BlkCode - (CSM_S64)(CSM_SIZE)PatchPtr) >> 2;
            if ((OrigWord & 0x7C000000u) == 0x14000000u &&
-@@ -10865,7 +11050,9 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -11094,7 +11279,9 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
                   ((IsGlobalPage && (!TargetCrossPage || Blk->CrossIsGlobal)) ||
                    ((KeyFlags & CSM_MODE_PG) == 0u))) {
          // Persistent Global (PTE_G=1) or flat non-paged cross-page direct chain!
@@ -493,7 +493,7 @@ index 05ed6ce..1bc3285 100644
        }
      } else {
        Ctx->LastPatchPtr = 0ULL;
-@@ -10877,9 +11064,20 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+@@ -11106,9 +11293,20 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
      Ctx->FastMap[FIdx].LinearRip  = LinearRip;
      Ctx->FastMap[FIdx].KeyGen     = FastIsGlobal ? GlobalKeyGen : ActiveKeyGen;
      Ctx->FastMap[FIdx].NativeCode = BlkCode;
@@ -518,10 +518,10 @@ index 05ed6ce..1bc3285 100644
      // Respect exact MaxSteps budget on bounded test runs
      CSM_U32 Remaining = MaxInsns - Executed;
 diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
-index 37c4af0..2663fc3 100644
+index 0de5e01..1a0300d 100644
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -304,14 +304,16 @@ typedef struct CSM_ALIGNED(16) {
+@@ -330,14 +330,16 @@ typedef struct CSM_ALIGNED(16) {
    CSM_U64        TlbWriteDirty[CSM_TLB_ENTRIES / 64u];
    CSM_U64        TlbExecDirty[CSM_TLB_ENTRIES / 64u];
    CSM_BOOL       TlbInitialized;
@@ -542,7 +542,7 @@ index 37c4af0..2663fc3 100644
  
    // Optional Bare-Metal EL1 4 KiB Hardware MMU Shadow Paging state (NULL on host SoftTLB)
    void           *HwMmu;
-@@ -839,8 +841,9 @@ typedef struct CSM_MACHINE {
+@@ -877,8 +879,9 @@ typedef struct CSM_MACHINE {
    CSM_U32           DevLockDepth;
    volatile CSM_U32  SmcGlobalGen;    // Bumped on cross-vCPU SMC page invalidation
    volatile CSM_U32  CodePageMarkGen; // Bumped when any vCPU marks a new code page
@@ -554,7 +554,7 @@ index 37c4af0..2663fc3 100644
    volatile CSM_U32  BspHostSleeping; // 1 while BSP is parked in interruptible host yield
    CSM_U64           LastFullDevTickNs;
 diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
-index 404e323..8ca1e3d 100644
+index ed9bf79..6e10608 100644
 --- a/AuroraCsmMmu.c
 +++ b/AuroraCsmMmu.c
 @@ -139,9 +139,13 @@ void CsmTlbFlushAll(CSM_CPU_STATE *Cpu) {

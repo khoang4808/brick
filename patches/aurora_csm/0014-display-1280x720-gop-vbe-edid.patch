@@ -1,6 +1,6 @@
-From e6ca28ae28a81296060220a9bb43b650340a7d5e Mon Sep 17 00:00:00 2001
+From 1015015f543ce3b59e873b8147cbb8a437f5e16f Mon Sep 17 00:00:00 2001
 From: Khoi Hoang <hoang115@purdue.edu>
-Date: Thu, 31 Dec 2026 15:27:31 +0700
+Date: Sat, 2 Jan 2027 09:28:26 +0700
 Subject: [PATCH] AuroraCsm: default display to 1280x720 (UEFI GOP, VBE 0x0142,
  16:9 EDID)
 
@@ -12,10 +12,10 @@ Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
  3 files changed, 36 insertions(+), 35 deletions(-)
 
 diff --git a/AuroraCsmDevices.c b/AuroraCsmDevices.c
-index 852603c..489d536 100644
+index a424894..3de0a03 100644
 --- a/AuroraCsmDevices.c
 +++ b/AuroraCsmDevices.c
-@@ -2900,8 +2900,8 @@ CsmDevicesProcessInput (
+@@ -2951,8 +2951,8 @@ CsmDevicesProcessInput (
            }
          }
          if (XhciTabletReady) {
@@ -26,7 +26,7 @@ index 852603c..489d536 100644
            M->UsbTabletX += (Ev->Param1 * 32767) / W;
            M->UsbTabletY += (Ev->Param2 * 32767) / H;
            if (M->UsbTabletX < 0) M->UsbTabletX = 0;
-@@ -4465,8 +4465,8 @@ CsmDevicesInit (
+@@ -4742,8 +4742,8 @@ CsmDevicesInit (
    M->Vga.RenderBuf       = SavedRenderBuf;
    M->Vga.RenderCapPixels = SavedRenderCap;
    M->Vga.BgaRegs[0]      = 0xB0C5u;
