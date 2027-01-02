@@ -1,0 +1,360 @@
+From 0f5e6cb894d424ae444eb699a8e9cfffaa352171 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 11:53:48 +0700
+Subject: [PATCH] AuroraCsm: exact VEX/SSE prescan liveness, fault-atomic
+ 256-bit LDP, and #DF triple-fault diagnostics
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmJitA64.c      | 172 +++++++++++++++++++++++++++++------------
+ AuroraCsmJitVexA64.inc |  23 ++++--
+ AuroraCsmMmu.c         |  29 ++++++-
+ 3 files changed, 162 insertions(+), 62 deletions(-)
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 08a61f5..21737bd 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -9408,10 +9408,10 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+     } else if (Op == 0xEBu || Op == 0xE9u || Op == 0xE8u || Op == 0xC3u || Op == 0xC2u) {
+       Term = CSM_TRUE; Ok = CSM_TRUE;
+     } else if ((Op == 0xC4u || Op == 0xC5u) && !Has66 && Rep == 0u && !HasLock && Rex == 0u) {
+-      // VEX prescan: recognize non-flag-touching & flag-killing VEX ops so dead-flag elision
+-      // flows right across AVX/AVX2/FMA3/BMI loops!
++      // Exact VEX prescan: strictly mirrors JitTranslateVex so dead-flag elision NEVER
++      // scans past an unsupported VEX instruction or misses a bail-capable instruction!
+       CSM_U8 VMap = 0u, VPp = 0u, VRex = 0u;
+-      CSM_BOOL VL = CSM_FALSE, VOk = CSM_FALSE;
++      CSM_BOOL VL = CSM_FALSE, VW = CSM_FALSE, VOk = CSM_FALSE;
+       if (Op == 0xC5u && Pos < MaxLen) {
+         CSM_U8 B1 = C[Pos++];
+         if (Is64 || (B1 & 0xC0u) == 0xC0u) {
+@@ -9422,11 +9422,11 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+       } else if (Op == 0xC4u && Pos + 1u < MaxLen) {
+         CSM_U8 B1 = C[Pos++], B2 = C[Pos++];
+         if (Is64 || (B1 & 0xC0u) == 0xC0u) {
+-          VMap = B1 & 0x1Fu; VL = ((B2 >> 2) & 1u) != 0u; VPp = B2 & 3u;
++          VMap = B1 & 0x1Fu; VW = ((B2 >> 7) & 1u) != 0u; VL = ((B2 >> 2) & 1u) != 0u; VPp = B2 & 3u;
+           CSM_U8 VR = Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
+           CSM_U8 VX = Is64 ? (CSM_U8)(((~B1) >> 6) & 1u) : 0u;
+           CSM_U8 VB = Is64 ? (CSM_U8)(((~B1) >> 5) & 1u) : 0u;
+-          VRex = (CSM_U8)((((B2 >> 7) & 1u) << 3) | (VR << 2) | (VX << 1) | VB);
++          VRex = (CSM_U8)((VW ? 8u : 0u) | (VR << 2) | (VX << 1) | VB);
+           VOk  = CSM_TRUE;
+         }
+       }
+@@ -9442,51 +9442,117 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+           }
+         } else if (VMap == 2u && !VL && VPp == 0u && (VOp == 0xF2u || VOp == 0xF3u || VOp == 0xF5u)) { // ANDN/BLSR/BLSMSK/BLSI/BZHI
+           if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
+-            if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++            CSM_U32 Sub = Mod.Reg & 7u;
++            if (VOp != 0xF3u || (Sub >= 1u && Sub <= 3u)) {
++              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++              Wr = X86_FLAGS_OSZAPC;
++              Ok = CSM_TRUE;
++            }
+           }
+         } else if (E != NULL && E->AvxReady) {
+-          if (VMap == 1u && VOp == 0x77u && VPp == 0u) { // VZEROUPPER / VZEROALL
+-            Ok = CSM_TRUE;
+-          } else if (VMap == 1u && (VOp == 0x2Eu || VOp == 0x2Fu) && VPp <= 1u) { // VUCOMIS*/VCOMIS*
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
+-              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
+-            }
+-          } else if (VMap == 1u && (VOp == 0x70u || VOp == 0x71u || VOp == 0x72u || VOp == 0x73u ||
+-                                    VOp == 0xC2u || VOp == 0xC4u || VOp == 0xC5u || VOp == 0xC6u)) {
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
+-              Pos++; if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
+-            }
+-          } else if (VMap == 1u && VOp != 0x12u && VOp != 0x13u && VOp != 0x16u && VOp != 0x17u &&
+-                     VOp != 0x2Cu && VOp != 0x2Du && VOp != 0xAEu && VOp != 0xF7u) {
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
+-              if (Mod.Mod != 3u || (VOp == 0x5Bu && VPp == 1u) || (VOp == 0xE6u && VPp == 3u)) Rd = X86_FLAGS_OSZAPC;
++          if (VMap == 1u) {
++            if (VOp == 0x77u && VPp == 0u) { // VZEROUPPER / VZEROALL
+               Ok = CSM_TRUE;
++            } else if ((VOp == 0x2Eu || VOp == 0x2Fu) && VPp <= 1u) { // VUCOMIS*/VCOMIS*
++              if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++                if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++                Wr = X86_FLAGS_OSZAPC;
++                Ok = CSM_TRUE;
++              }
++            } else if ((VOp == 0x70u && VPp >= 1u) || VOp == 0xC2u || (VOp == 0xC6u && VPp <= 1u)) {
++              if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
++                Pos++; if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++              }
++            } else if ((VOp == 0x71u || VOp == 0x72u || VOp == 0x73u) && VPp == 1u) {
++              if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Mod.Mod == 3u && Pos < MaxLen) {
++                CSM_U32 Sub = Mod.Reg & 7u;
++                CSM_BOOL SubOk = (VOp != 0x73u) ? (Sub == 2u || Sub == 4u || Sub == 6u)
++                                                : (Sub == 2u || Sub == 3u || Sub == 6u || Sub == 7u);
++                if (SubOk) { Pos++; Ok = CSM_TRUE; }
++              }
++            } else if ((VOp == 0xC4u || VOp == 0xC5u) && VPp == 1u && !VL) { // VPINSRW / VPEXTRW
++              if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen &&
++                  !(VOp == 0xC5u && Mod.Mod != 3u)) {
++                Pos++; if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++              }
++            } else {
++              CSM_BOOL IsM1 =
++                  (((VOp == 0x10u || VOp == 0x11u || VOp == 0x28u || VOp == 0x29u || VOp == 0x2Bu) && VPp <= 1u) ||
++                   ((VOp == 0x6Fu || VOp == 0x7Fu) && (VPp == 1u || VPp == 2u)) ||
++                   (VOp == 0xE7u && VPp == 1u) || (VOp == 0xF0u && VPp == 3u) ||
++                   ((VOp == 0x10u || VOp == 0x11u) && (VPp == 2u || VPp == 3u)) ||
++                   (!VL && ((VPp == 1u && (VOp == 0x6Eu || VOp == 0x7Eu || VOp == 0xD6u)) ||
++                            (VPp == 2u && VOp == 0x7Eu))) ||
++                   (VOp == 0x12u && (VPp == 2u || VPp == 3u)) || (VOp == 0x16u && VPp == 2u) ||
++                   ((VOp == 0x14u || VOp == 0x15u) && VPp <= 1u) ||
++                   (VOp >= 0x54u && VOp <= 0x57u && VPp <= 1u) ||
++                   VOp == 0x58u || VOp == 0x59u || VOp == 0x5Cu || VOp == 0x5Du || VOp == 0x5Eu || VOp == 0x5Fu ||
++                   VOp == 0x51u || ((VOp == 0x52u || VOp == 0x53u) && (VPp == 0u || VPp == 2u)) ||
++                   (VOp == 0x2Au && (VPp == 2u || VPp == 3u)) ||
++                   VOp == 0x5Au || (VOp == 0x5Bu && VPp <= 2u) || (VOp == 0xE6u && VPp >= 1u) ||
++                   (VOp == 0x50u && VPp <= 1u) || (VOp == 0xD7u && VPp == 1u) ||
++                   ((VOp == 0x7Cu || VOp == 0x7Du || VOp == 0xD0u) && (VPp == 1u || VPp == 3u)) ||
++                   (VPp == 1u &&
++                    ((VOp >= 0x60u && VOp <= 0x6Du) || (VOp >= 0x74u && VOp <= 0x76u) ||
++                     (VOp >= 0xD1u && VOp <= 0xD5u) || (VOp >= 0xD8u && VOp <= 0xE5u) ||
++                     (VOp >= 0xE8u && VOp <= 0xEFu) || (VOp >= 0xF1u && VOp <= 0xF6u) ||
++                     (VOp >= 0xF8u && VOp <= 0xFEu))));
++              if (IsM1 && DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++                CSM_BOOL BadMemOnly = ((VOp == 0x2Bu || VOp == 0xE7u || VOp == 0xF0u) && Mod.Mod == 3u);
++                CSM_BOOL BadRegOnly = ((VOp == 0x50u || VOp == 0xD7u) && Mod.Mod != 3u);
++                if (!BadMemOnly && !BadRegOnly) {
++                  if (Mod.Mod != 3u || (VOp == 0x5Bu && VPp == 1u) || (VOp == 0xE6u && VPp == 3u)) {
++                    Rd = X86_FLAGS_OSZAPC;
++                  }
++                  Ok = CSM_TRUE;
++                }
++              }
+             }
+-          } else if (VMap == 2u && VPp == 1u && (VOp == 0x0Eu || VOp == 0x0Fu || VOp == 0x17u)) { // VTEST/VPTEST
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
+-              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
+-            }
+-          } else if (VMap == 2u && VPp == 1u &&
+-                     ((VOp >= 0x96u && VOp <= 0x9Fu) || (VOp >= 0xA6u && VOp <= 0xAFu) || (VOp >= 0xB6u && VOp <= 0xBFu) ||
+-                      VOp == 0x00u || VOp == 0x04u || VOp == 0x13u || VOp == 0x16u ||
+-                      VOp == 0x18u || VOp == 0x19u || VOp == 0x1Au || (VOp >= 0x1Cu && VOp <= 0x1Eu) ||
+-                      (VOp >= 0x20u && VOp <= 0x25u) || (VOp >= 0x28u && VOp <= 0x2Bu) ||
+-                      (VOp >= 0x30u && VOp <= 0x40u) || (VOp >= 0x45u && VOp <= 0x47u) ||
+-                      (VOp >= 0x58u && VOp <= 0x5Au) || VOp == 0x78u || VOp == 0x79u ||
+-                      (VOp >= 0xDBu && VOp <= 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u))) {
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
+-              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++          } else if (VMap == 2u && VPp == 1u) {
++            if (VOp == 0x0Eu || VOp == 0x0Fu || VOp == 0x17u) { // VTEST/VPTEST
++              if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++                if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++                Wr = X86_FLAGS_OSZAPC;
++                Ok = CSM_TRUE;
++              }
++            } else {
++              CSM_BOOL IsM2 =
++                  ((VOp >= 0x96u && VOp <= 0x9Fu) || (VOp >= 0xA6u && VOp <= 0xAFu) || (VOp >= 0xB6u && VOp <= 0xBFu) ||
++                   VOp == 0x00u || VOp == 0x04u || VOp == 0x13u ||
++                   ((VOp == 0x16u || VOp == 0x36u) && VL) ||
++                   VOp == 0x18u || (VOp == 0x19u && VL) || ((VOp == 0x1Au || VOp == 0x5Au) && VL) ||
++                   (VOp >= 0x1Cu && VOp <= 0x1Eu) ||
++                   (VOp >= 0x20u && VOp <= 0x25u) || (VOp >= 0x28u && VOp <= 0x2Bu) ||
++                   (VOp >= 0x30u && VOp <= 0x35u) || (VOp >= 0x37u && VOp <= 0x40u) ||
++                   (VOp >= 0x45u && VOp <= 0x47u) ||
++                   VOp == 0x58u || VOp == 0x59u || VOp == 0x78u || VOp == 0x79u ||
++                   (VOp >= 0xDBu && VOp <= 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u));
++              if (IsM2 && DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++                if (!((VOp == 0x1Au || VOp == 0x5Au || VOp == 0x2Au) && Mod.Mod == 3u)) {
++                  if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++                  Ok = CSM_TRUE;
++                }
++              }
+             }
+-          } else if (VMap == 3u && VPp == 1u &&
+-                     (VOp == 0x00u || VOp == 0x01u || VOp == 0x02u || VOp == 0x04u || VOp == 0x05u || VOp == 0x06u ||
+-                      (VOp >= 0x08u && VOp <= 0x0Fu) || (VOp >= 0x14u && VOp <= 0x19u) || VOp == 0x1Du ||
+-                      VOp == 0x20u || VOp == 0x22u || VOp == 0x38u || VOp == 0x39u || VOp == 0x46u ||
+-                      (VOp >= 0x4Au && VOp <= 0x4Cu) ||
+-                      (VOp == 0x44u && !VL && E->Ctx && E->Ctx->FeatAes >= 2u) ||
+-                      (VOp == 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u))) {
+-            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
+-              Pos++; if (Mod.Mod != 3u || (VOp >= 0x08u && VOp <= 0x0Bu) || VOp == 0x1Du) Rd = X86_FLAGS_OSZAPC;
+-              Ok = CSM_TRUE;
++          } else if (VMap == 3u && VPp == 1u) {
++            CSM_BOOL IsM3 =
++                (((VOp == 0x00u || VOp == 0x01u) && VL && VW) ||
++                 VOp == 0x02u || VOp == 0x04u || VOp == 0x05u ||
++                 ((VOp == 0x06u || VOp == 0x18u || VOp == 0x19u || VOp == 0x38u || VOp == 0x39u || VOp == 0x46u) && VL) ||
++                 (VOp >= 0x08u && VOp <= 0x0Fu) ||
++                 (((VOp >= 0x14u && VOp <= 0x17u) || VOp == 0x20u || VOp == 0x22u) && !VL) ||
++                 VOp == 0x1Du ||
++                 (VOp >= 0x4Au && VOp <= 0x4Cu) ||
++                 (VOp == 0x44u && !VL && E->Ctx && E->Ctx->FeatAes >= 2u) ||
++                 (VOp == 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u));
++            if (IsM3 && DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
++              CSM_U8 VImm = C[Pos++];
++              if (VOp != 0x1Du || (VImm & 4u) != 0u || (VImm & 3u) == 0u) {
++                if (Mod.Mod != 3u || (VOp >= 0x08u && VOp <= 0x0Bu) || VOp == 0x1Du) {
++                  Rd = X86_FLAGS_OSZAPC;
++                }
++                Ok = CSM_TRUE;
++              }
+             }
+           }
+         }
+@@ -9562,18 +9628,20 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+               Wr = X86_FLAGS_OSZAPC;
+               Ok = CSM_TRUE;
+             } else if (Op3 == 0x00u ||
+-                       (!Has66 && Op3 >= 0xC8u && Op3 <= 0xCDu) ||
++                       (!Has66 && ((Op3 >= 0xC8u && Op3 <= 0xCAu && E != NULL && E->Ctx && E->Ctx->FeatSha1 >= 1u) ||
++                                   (Op3 >= 0xCBu && Op3 <= 0xCDu && E != NULL && E->Ctx && E->Ctx->FeatSha2 >= 1u))) ||
+                        (Has66 && ((Op3 >= 0x20u && Op3 <= 0x25u) || (Op3 >= 0x30u && Op3 <= 0x35u) ||
+                                   (Op3 >= 0x37u && Op3 <= 0x40u) ||
+-                                  (Op3 >= 0xDBu && Op3 <= 0xDFu) ||
++                                  (Op3 >= 0xDBu && Op3 <= 0xDFu && E != NULL && E->Ctx && E->Ctx->FeatAes >= 1u) ||
+                                   Op3 == 0x10u || Op3 == 0x14u || Op3 == 0x15u ||
+                                   Op3 == 0x1Cu || Op3 == 0x1Du || Op3 == 0x1Eu ||
+-                                  Op3 == 0x28u || Op3 == 0x29u || Op3 == 0x2Au || Op3 == 0x2Bu))) {
++                                  Op3 == 0x28u || Op3 == 0x29u || (Op3 == 0x2Au && Mod.Mod != 3u) || Op3 == 0x2Bu))) {
+               if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
+               Ok = CSM_TRUE;
+             }
+           }
+-        } else if (Op2 == 0x3Au && !Has66 && Rep == 0u && Pos < MaxLen && C[Pos] == 0xCCu) {
++        } else if (Op2 == 0x3Au && !Has66 && Rep == 0u && Pos < MaxLen && C[Pos] == 0xCCu &&
++                   E != NULL && E->Ctx && E->Ctx->FeatSha1 >= 1u) {
+           Pos++;
+           if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Pos < MaxLen) {
+             Pos++;
+@@ -9584,10 +9652,12 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+           CSM_U8 Op3 = C[Pos++];
+           if ((Op3 >= 0x08u && Op3 <= 0x0Fu) ||
+               (Op3 >= 0x14u && Op3 <= 0x17u) ||
+-              Op3 == 0x20u || Op3 == 0x22u || Op3 == 0x44u || Op3 == 0xDFu) {
++              Op3 == 0x20u || Op3 == 0x22u ||
++              (Op3 == 0x44u && E != NULL && E->Ctx && E->Ctx->FeatAes >= 2u) ||
++              (Op3 == 0xDFu && E != NULL && E->Ctx && E->Ctx->FeatAes >= 1u)) {
+             if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Pos < MaxLen) {
+               Pos++;
+-              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++              if (Mod.Mod != 3u || (Op3 >= 0x08u && Op3 <= 0x0Bu)) Rd = X86_FLAGS_OSZAPC;
+               Ok = CSM_TRUE;
+             }
+           }
+diff --git a/AuroraCsmJitVexA64.inc b/AuroraCsmJitVexA64.inc
+index a1ed738..0265a48 100644
+--- a/AuroraCsmJitVexA64.inc
++++ b/AuroraCsmJitVexA64.inc
+@@ -542,15 +542,15 @@ static JIT_INSN_STATUS JitTranslateVex(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+     CSM_BOOL Is64Op  = E->Is64 && VexW;
+     CSM_U32  Size    = Is64Op ? 8u : 4u;
+     CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    // Flush any pending VirtCc BEFORE loading/computing so EmitStoreGpr cannot clobber X4/X2!
++    JitBeforeWriteX86Gpr(E, VexVvvv, Size, CSM_TRUE);
++    JitBeforeWriteX86Gpr(E, M.Reg, Size, CSM_TRUE);
+     if (M.Mod == 3u) {
+       EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
+     } else {
+       EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
+       EmitHostLoad(E, A64_X0, Size);
+     }
+-    // Flush any pending VirtCc BEFORE EmitUmulh so EmitStoreGpr cannot clobber X4/X2!
+-    JitBeforeWriteX86Gpr(E, VexVvvv, Size, CSM_TRUE);
+-    JitBeforeWriteX86Gpr(E, M.Reg, Size, CSM_TRUE);
+     if (Is64Op) {
+       EmitMul(E, CSM_TRUE, A64_X3, A64_X26, A64_X0);   // X3 = Lo (RDX * Rm)
+       EmitUmulh(E, A64_X4, A64_X26, A64_X0);           // X4 = Hi
+@@ -754,9 +754,10 @@ static JIT_INSN_STATUS JitTranslateVex(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+           }
+         } else {
+           if (VexL) {
+-            EmitLdpQOff(E, JitXmmV(M.Reg), 0u, A64_X5, 0);
++            EmitLdpQOff(E, 4u, 5u, A64_X5, 0);
+             if (!E->TsoActive) EmitDmbIshLd(E);
+-            EmitStoreYmmHiQ(E, 0u, M.Reg);
++            EmitMovVec16B(E, JitXmmV(M.Reg), 4u);
++            EmitStoreYmmHiQ(E, 5u, M.Reg);
+           } else {
+             EmitLdrQ(E, JitXmmV(M.Reg), A64_X5, 0u);
+             if (!E->TsoActive) EmitDmbIshLd(E);
+@@ -1747,8 +1748,16 @@ static JIT_INSN_STATUS JitTranslateVex(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+       CSM_U32 Bytes   = VexL ? 32u : 16u;
+       EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Bytes, CSM_FALSE);
+       EmitBailIfUnaligned(E, A64_X5, Bytes);
+-      if (VexL) { EmitLdpQOff(E, JitXmmV(M.Reg), 7u, A64_X5, 0); if (!E->TsoActive) EmitDmbIshLd(E); EmitStoreYmmHiQ(E, 7u, M.Reg); }
+-      else      { EmitLdrQ(E, JitXmmV(M.Reg), A64_X5, 0u); if (!E->TsoActive) EmitDmbIshLd(E); EmitZeroYmmHi(E, M.Reg); }
++      if (VexL) {
++        EmitLdpQOff(E, 4u, 5u, A64_X5, 0);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++        EmitMovVec16B(E, JitXmmV(M.Reg), 4u);
++        EmitStoreYmmHiQ(E, 5u, M.Reg);
++      } else {
++        EmitLdrQ(E, JitXmmV(M.Reg), A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++        EmitZeroYmmHi(E, M.Reg);
++      }
+       *InsnLenOut = Pos;
+       return JIT_INSN_CONT;
+     }
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index f898a82..c1a6108 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -3566,6 +3566,12 @@ static CSM_BOOL CsmDeliverVector(CSM_MACHINE *M, CSM_U8 Vector, CSM_BOOL IsExcep
+ 
+ void CsmDeliverPendingException(CSM_MACHINE *M) {
+   CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  CSM_U8  OrigVec   = Cpu->ExcVector;
++  CSM_U32 OrigCode  = Cpu->ExcErrorCode;
++  CSM_U64 OrigCr2   = Cpu->ExcCr2;
++  CSM_U8  Fail1Vec  = 0u;
++  CSM_U32 Fail1Code = 0u;
++  CSM_U64 Fail1Cr2  = 0ULL;
+ 
+   while (Cpu->ExcPending) {
+     CSM_U8   Vec     = Cpu->ExcVector;
+@@ -3580,8 +3586,10 @@ void CsmDeliverPendingException(CSM_MACHINE *M) {
+ 
+     Cpu->ExcDepth++;
+     if (Cpu->ExcDepth >= 3u) {
+-      CsmLogMsg(M, "Triple fault at RIP=0x%llx vec=%u cr2=0x%llx\n",
+-                (unsigned long long)Cpu->Rip, (unsigned)Vec, (unsigned long long)Cpu->Cr2);
++      CsmLogMsg(M, "Triple fault (vCPU%u) at RIP=0x%llx vec=%u cr2=0x%llx cr3=0x%llx rsp=0x%llx cpl=%u\n",
++                (unsigned)CsmGetVcpuId(), (unsigned long long)Cpu->Rip, (unsigned)Vec,
++                (unsigned long long)Cpu->Cr2, (unsigned long long)Cpu->Cr3,
++                (unsigned long long)Cpu->Regs[X86_RSP], (unsigned)Cpu->Cpl);
+       M->ExitReason   = CSM_EXIT_TRIPLE_FAULT;
+       M->Running      = CSM_FALSE;
+       Cpu->Halted     = 1u;
+@@ -3597,13 +3605,26 @@ void CsmDeliverPendingException(CSM_MACHINE *M) {
+ 
+     // Delivery itself faulted: escalate to Double Fault (#DF) or Triple Fault
+     if (Cpu->ExcDepth == 1u) {
++      Fail1Vec          = Cpu->ExcVector;
++      Fail1Code         = Cpu->ExcErrorCode;
++      Fail1Cr2          = Cpu->ExcCr2;
+       Cpu->ExcPending   = CSM_TRUE;
+       Cpu->ExcVector    = X86_EXC_DF;
+       Cpu->ExcHasCode   = CSM_TRUE;
+       Cpu->ExcErrorCode = 0;
+     } else {
+-      CsmLogMsg(M, "Triple fault during #DF delivery at RIP=0x%llx cr2=0x%llx\n",
+-                (unsigned long long)Cpu->Rip, (unsigned long long)Cpu->Cr2);
++      CsmLogMsg(M,
++                "Triple fault during #DF delivery (vCPU%u) at RIP=0x%llx cr2=0x%llx "
++                "orig=(v=%u e=0x%x cr2=0x%llx) fail1=(v=%u e=0x%x cr2=0x%llx) "
++                "failDf=(v=%u e=0x%x cr2=0x%llx) cr3=0x%llx rsp=0x%llx cpl=%u cs=0x%x tr=0x%x(0x%llx) idtr=0x%llx\n",
++                (unsigned)CsmGetVcpuId(), (unsigned long long)Cpu->Rip, (unsigned long long)Cpu->Cr2,
++                (unsigned)OrigVec, (unsigned)OrigCode, (unsigned long long)OrigCr2,
++                (unsigned)Fail1Vec, (unsigned)Fail1Code, (unsigned long long)Fail1Cr2,
++                (unsigned)Cpu->ExcVector, (unsigned)Cpu->ExcErrorCode, (unsigned long long)Cpu->ExcCr2,
++                (unsigned long long)Cpu->Cr3, (unsigned long long)Cpu->Regs[X86_RSP],
++                (unsigned)Cpu->Cpl, (unsigned)Cpu->Seg[X86_SEG_CS].Selector,
++                (unsigned)Cpu->Tr.Selector, (unsigned long long)Cpu->Tr.Base,
++                (unsigned long long)Cpu->IdtrBase);
+       M->ExitReason   = CSM_EXIT_TRIPLE_FAULT;
+       M->Running      = CSM_FALSE;
+       Cpu->Halted     = 1u;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -220,3 +220,14 @@ and patched in lexical order using the patches in this directory, keeping
       tracking for 256-bit memory operands, keys JIT blocks on `AvxReady` (`CR4.OSXSAVE` +
       `XCR0[2:1]==3` + `!CR0.TS` + `!CR0.EM`), and wires VEX/BMI/MOVBE flag liveness into
       `JitPrescanFlagLiveness`.
+
+18. **`0018-jit-vex-prescan-atomic-ldp-and-df-diag.patch`**
+    - Tightens `JitPrescanFlagLiveness` in `AuroraCsmJitA64.c` so VEX Maps 1–3, BMI1/2,
+      AES-NI/SHA-NI, and SSE4.1 `ROUND*` match `JitTranslateOne`/`JitTranslateVex` 1-to-1
+      (verified 179,328/179,328 encodings across 64-bit AVX+HWMMU, 64-bit SSE-only, and 32-bit
+      with 0 mismatches), preventing dead-flag elision from scanning past unsupported VEX
+      instructions or missing bail-capable instructions.
+    - Stages 256-bit `VMOV*`/`VMOVNTDQA` `LDP Q` loads through scratch `V4/V5` before writing
+      pinned `V16..V31` so cross-page Data Aborts never partially corrupt `XMM[dst]`, flushes
+      `VirtCc` before `MULX` operand loads, and enriches `CsmDeliverPendingException` triple-fault
+      logging with originating/escalated vectors, `CR3`, `RSP`, `CPL`, `TR`, and `IDTR`.
