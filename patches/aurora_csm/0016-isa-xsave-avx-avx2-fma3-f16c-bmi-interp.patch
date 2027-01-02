@@ -1,0 +1,2538 @@
+From 5fc203f7059e0258c02662057a018616c4f93db1 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 11:23:21 +0700
+Subject: [PATCH] AuroraCsm: add XSAVE/OSXSAVE/YMM state and complete
+ AVX/AVX2/FMA3/F16C/BMI1/BMI2 interpreter
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmCpu.c     |   46 +-
+ AuroraCsmJitA64.c  |    3 +
+ AuroraCsmMachine.h |   10 +-
+ AuroraCsmMmu.c     |   39 +-
+ AuroraCsmSseFpu.c  |  234 +++++
+ AuroraCsmVex.inc   | 2052 ++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 2359 insertions(+), 25 deletions(-)
+ create mode 100644 AuroraCsmVex.inc
+
+diff --git a/AuroraCsmCpu.c b/AuroraCsmCpu.c
+index 9cc927f..ffd395d 100644
+--- a/AuroraCsmCpu.c
++++ b/AuroraCsmCpu.c
+@@ -1260,6 +1260,10 @@ static CSM_BOOL Exec0FOpcode(CSM_MACHINE *M, CSM_U64 StartRip, CSM_U64 *CurRip,
+             Cpu->Rflags |= X86_FLAG_AC;
+             return CSM_TRUE;
+           case 0xD0: {  // XGETBV
++            if ((Cpu->Cr4 & X86_CR4_OSXSAVE) == 0ULL) {
++              CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++              return CSM_FALSE;
++            }
+             if ((CSM_U32)Cpu->Regs[X86_RCX] != 0) {
+               CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
+               return CSM_FALSE;
+@@ -1269,12 +1273,18 @@ static CSM_BOOL Exec0FOpcode(CSM_MACHINE *M, CSM_U64 StartRip, CSM_U64 *CurRip,
+             return CSM_TRUE;
+           }
+           case 0xD1: {  // XSETBV
++            if ((Cpu->Cr4 & X86_CR4_OSXSAVE) == 0ULL) {
++              CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++              return CSM_FALSE;
++            }
+             if ((IsPe && Cpu->Cpl != 0) || (CSM_U32)Cpu->Regs[X86_RCX] != 0) {
+               CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
+               return CSM_FALSE;
+             }
+             CSM_U64 Val = ((CSM_U64)(CSM_U32)Cpu->Regs[X86_RDX] << 32) | (CSM_U32)Cpu->Regs[X86_RAX];
+-            if ((Val & 1ULL) == 0) {
++            // SDM: bit 0 (x87) must be 1; only bits 0..2 supported; bit 2 (AVX) requires bit 1 (SSE)
++            if ((Val & 1ULL) == 0ULL || (Val & ~0x7ULL) != 0ULL ||
++                ((Val & 4ULL) != 0ULL && (Val & 2ULL) == 0ULL)) {
+               CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
+               return CSM_FALSE;
+             }
+@@ -1902,20 +1912,12 @@ static CSM_BOOL Exec0FOpcode(CSM_MACHINE *M, CSM_U64 StartRip, CSM_U64 *CurRip,
+           return MemWriteVal(M, Mrm.Seg, Ea, 4, Cpu->Mxcsr);
+         case 4:    // XSAVE
+         case 6: {  // XSAVEOPT
+-          if (!CsmExecFxsave(M, Mrm.Seg, Ea, Is64 && RexW)) return CSM_FALSE;
+-          CSM_U8 Hdr[64];
+-          CsmZeroMem(Hdr, sizeof(Hdr));
+-          CsmWriteLe64(Hdr, Cpu->Xcr0 & (((CSM_U64)(CSM_U32)Cpu->Regs[X86_RDX] << 32) | (CSM_U32)Cpu->Regs[X86_RAX]));
+-          return CsmMemWrite(M, Mrm.Seg, Ea + 512ULL, 64, Hdr);
++          CSM_U64 Mask = ((CSM_U64)(CSM_U32)Cpu->Regs[X86_RDX] << 32) | (CSM_U32)Cpu->Regs[X86_RAX];
++          return CsmExecXsave(M, Mrm.Seg, Ea, Is64 && RexW, Mask, (Mrm.RawReg == 6u));
+         }
+         case 5: {  // XRSTOR
+-          CSM_U8 Hdr[8];
+-          if (!CsmMemRead(M, Mrm.Seg, Ea + 512ULL, 8, Hdr)) return CSM_FALSE;
+-          CSM_U64 Bv = CsmReadLe64(Hdr);
+-          if ((Bv & 3ULL) != 0) {
+-            return CsmExecFxrstor(M, Mrm.Seg, Ea, Is64 && RexW);
+-          }
+-          return CSM_TRUE;
++          CSM_U64 Mask = ((CSM_U64)(CSM_U32)Cpu->Regs[X86_RDX] << 32) | (CSM_U32)Cpu->Regs[X86_RAX];
++          return CsmExecXrstor(M, Mrm.Seg, Ea, Is64 && RexW, Mask);
+         }
+         case 7:  // CLFLUSH / CLFLUSHOPT
+           return CSM_TRUE;
+@@ -3185,9 +3187,21 @@ CSM_BOOL CsmCpuStepOne(CSM_MACHINE *M) {
+       break;
+     }
+ 
+-    case 0xC4:    // LES (non-64-bit)
+-    case 0xC5: {  // LDS (non-64-bit)
+-      if (Is64) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); break; }
++    case 0xC4:    // VEX 3-byte (64-bit, or 32-bit PE when next byte[7:6]==11b) / LES (non-64-bit)
++    case 0xC5: {  // VEX 2-byte (64-bit, or 32-bit PE when next byte[7:6]==11b) / LDS (non-64-bit)
++      if (Is64) {
++        CsmExecVex(M, Op, StartRip, &CurRip, SegOvr, AddrSize, Has66, Rep, Lock, HasRex);
++        break;
++      }
++      if (IsPe && (Cpu->ModeFlags & CSM_MODE_VM) == 0u) {
++        CSM_U64 PeekRip = CurRip;
++        CSM_U8 NextB = 0u;
++        if (!Fetch8(M, &PeekRip, &NextB)) break;
++        if ((NextB & 0xC0u) == 0xC0u) {
++          CsmExecVex(M, Op, StartRip, &CurRip, SegOvr, AddrSize, Has66, Rep, Lock, HasRex);
++          break;
++        }
++      }
+       CPU_MODRM Mrm;
+       if (!DecodeModRm(M, &CurRip, AddrSize, Rex, SegOvr, &Mrm)) break;
+       if (!Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); break; }
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index c119480..2a772ee 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -58,6 +58,9 @@ _Static_assert((CSM_OFFSETOF(CSM_CPU_STATE, Seg) + X86_SEG_GS * sizeof(CSM_SEG)
+ _Static_assert((CSM_OFFSETOF(CSM_CPU_STATE, Xmm) & 15u) == 0u &&
+                (CSM_OFFSETOF(CSM_CPU_STATE, Xmm) + 16u * sizeof(CSM_XMM)) < 16380u,
+                "Xmm[] must be 16B-aligned and fit AArch64 scaled LDR/STR S/D/Q offset");
++_Static_assert((CSM_OFFSETOF(CSM_CPU_STATE, YmmHi) & 15u) == 0u &&
++               (CSM_OFFSETOF(CSM_CPU_STATE, YmmHi) + 16u * sizeof(CSM_XMM)) < 16380u,
++               "YmmHi[] must be 16B-aligned and fit AArch64 scaled LDR/STR S/D/Q offset");
+ _Static_assert((CSM_OFFSETOF(CSM_CPU_STATE, FpuRegs) & 7u) == 0u &&
+                (CSM_OFFSETOF(CSM_CPU_STATE, FpuRegs) + 8u * sizeof(double)) < 32760u,
+                "FpuRegs[] must be 8B-aligned and fit AArch64 scaled LDR/STR D offset");
+diff --git a/AuroraCsmMachine.h b/AuroraCsmMachine.h
+index 1a0300d..2b1b15f 100644
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -306,8 +306,9 @@ typedef struct CSM_ALIGNED(16) {
+   CSM_U64        FpuIp;
+   CSM_U64        FpuDp;
+ 
+-  // SSE / SSE2 state (16-byte aligned)
++  // SSE / SSE2 / AVX state (16-byte aligned; YmmHi[i] holds bits 255:128 of YMMi)
+   CSM_XMM        Xmm[16];
++  CSM_XMM        YmmHi[16];
+   CSM_U32        Mxcsr;
+   CSM_U32        TlbGen;           // Bumped on every TLB flush for JIT FastMap coherency
+   CSM_U32        TlbGlobalGen;     // Bumped only on global/page TLB flush (survives CR3 switch!)
+@@ -1044,8 +1045,15 @@ CSM_BOOL CsmExecX87(CSM_MACHINE *M, CSM_U8 Opcode, CSM_U64 StartRip, CSM_U64 *Cu
+ CSM_BOOL CsmExecSse(CSM_MACHINE *M, CSM_U8 Prefix66F2F3, CSM_U8 Op2, CSM_U8 Op3,
+                     CSM_U64 StartRip, CSM_U64 *CurRip, X86_SEG_ID SegOvr,
+                     CSM_U32 AddrSize, CSM_U8 Rex);
++CSM_BOOL CsmExecVex(CSM_MACHINE *M, CSM_U8 VexLead, CSM_U64 StartRip, CSM_U64 *CurRip,
++                    X86_SEG_ID SegOvr, CSM_U32 AddrSize, CSM_BOOL Has66,
++                    CSM_U8 Rep, CSM_BOOL Lock, CSM_BOOL HasRex);
+ CSM_BOOL CsmExecFxsave(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64);
+ CSM_BOOL CsmExecFxrstor(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64);
++CSM_BOOL CsmExecXsave(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64,
++                      CSM_U64 Mask, CSM_BOOL IsOpt);
++CSM_BOOL CsmExecXrstor(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64,
++                       CSM_U64 Mask);
+ 
+ // --- Module C: AArch64 Hardware-TSO JIT (AuroraCsmJitA64.c) ---
+ CSM_BOOL CsmJitInit(CSM_MACHINE *M, CSM_SIZE CodeCacheBytes);
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index 86254df..f898a82 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -4277,22 +4277,26 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+ 
+   switch (Leaf) {
+     case 0x00000000u:
+-      A = 0x0000000Bu;      // Max standard leaf
++      A = 0x0000000Du;      // Max standard leaf (0x0D = XSAVE enumeration)
+       B = 0x756E6547u;      // "Genu"
+       D = 0x49656E69u;      // "ineI"
+       C = 0x6C65746Eu;      // "ntel"
+       break;
+ 
+     case 0x00000001u: {
++      CSM_CPU_STATE *Cpu = CsmCurCpu(M);
+       CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
+       CSM_U32 MaxIds = (N > 4u) ? 8u : (N > 2u) ? 4u : (N > 1u) ? 2u : 1u;
+       CSM_LAPIC_STATE *Lapic = CsmCurLapic(M);
+       A = CSM_CPUID_SIGNATURE;
+       // Initial APIC ID | Max addressable logical IDs (power of 2 >= N) | CLFLUSH=64B (8*8) | Brand=0
+       B = (Lapic->Id & 0xFF000000u) | ((MaxIds & 0xFFu) << 16) | (8u << 8);
+-      // ECX: SSE3(0), PCLMULQDQ(1), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), POPCNT(23), AES(25)
+-      C = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) |
+-          (1u << 19) | (1u << 20) | (1u << 23) | (1u << 25);
++      // ECX: SSE3(0), PCLMULQDQ(1), SSSE3(9), FMA(12), CX16(13), SSE4.1(19), SSE4.2(20),
++      //      MOVBE(22), POPCNT(23), AES(25), XSAVE(26), OSXSAVE(27, dynamic), AVX(28), F16C(29)
++      C = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 12) | (1u << 13) |
++          (1u << 19) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 25) |
++          (1u << 26) | (((Cpu->Cr4 & X86_CR4_OSXSAVE) != 0ULL) ? (1u << 27) : 0u) |
++          (1u << 28) | (1u << 29);
+       // EDX: FPU(0)..SSE2(26), plus HTT(28) when NumVcpus > 1 so OS reads EBX[23:16]!
+       D = (1u << 0)  | (1u << 1)  | (1u << 2)  | (1u << 3)  |
+           (1u << 4)  | (1u << 5)  | (1u << 6)  | (1u << 7)  |
+@@ -4342,13 +4346,32 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+ 
+     case 0x00000007u:
+       if (SubLeaf == 0u) {
+-        // EBX[29]: SHA-NI
+-        B = (1u << 29);
++        // EBX: BMI1(3), AVX2(5), BMI2(8), SHA-NI(29)
++        B = (1u << 3) | (1u << 5) | (1u << 8) | (1u << 29);
+         // EDX[29]: IA32_ARCH_CAPABILITIES MSR present (exposes RDCL_NO/MDS_NO/SSB_NO/TAA_NO)
+         D = (1u << 29);
+       }
+       break;
+ 
++    case 0x0000000Du: {
++      // Processor Extended State Enumeration (XSAVE / XSAVEOPT / AVX YMM_Hi128)
++      CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++      if (SubLeaf == 0u) {
++        A = 0x00000007u;  // Supported XCR0[31:0]: x87(0) | SSE(1) | AVX(2)
++        B = ((Cpu->Xcr0 & 4ULL) != 0ULL) ? 832u : 576u;  // Active XSAVE area size
++        C = 832u;         // Max XSAVE area size (512 legacy + 64 header + 256 YMM_Hi128)
++        D = 0u;
++      } else if (SubLeaf == 1u) {
++        A = (1u << 0);    // XSAVEOPT supported (standard uncompressed format)
++      } else if (SubLeaf == 2u) {
++        A = 256u;         // YMM_Hi128 state size (16 x 16 bytes)
++        B = 576u;         // YMM_Hi128 offset in XSAVE area (0x240)
++        C = 0u;
++        D = 0u;
++      }
++      break;
++    }
++
+     case 0x0000000Bu: {
+       // Extended Topology Enumeration
+       CSM_U32 N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
+@@ -4375,8 +4398,8 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+       break;
+ 
+     case 0x80000001u:
+-      // ECX: LAHF_LM(0), PREFETCHW(8) — required by Windows 8.1/10 x64!
+-      C = (1u << 0) | (1u << 8);
++      // ECX: LAHF_LM(0), ABM/LZCNT(5), PREFETCHW(8)
++      C = (1u << 0) | (1u << 5) | (1u << 8);
+       // EDX: SYSCALL(11), NX(20), PDPE1GB(26), RDTSCP(27), LM(29)
+       D = (1u << 11) | (1u << 20) | (1u << 26) | (1u << 27) | (1u << 29);
+       break;
+diff --git a/AuroraCsmSseFpu.c b/AuroraCsmSseFpu.c
+index c81a0bd..7c778e2 100644
+--- a/AuroraCsmSseFpu.c
++++ b/AuroraCsmSseFpu.c
+@@ -1683,6 +1683,238 @@ CSM_BOOL CsmExecFxrstor(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOO
+   return CSM_TRUE;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Public API: CsmExecXsave / CsmExecXrstor (Standard XSAVE + AVX YMM_Hi128)
++// ---------------------------------------------------------------------------
++
++CSM_BOOL CsmExecXsave(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64,
++                      CSM_U64 Mask, CSM_BOOL IsOpt) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  if ((Cpu->Cr4 & X86_CR4_OSXSAVE) == 0ULL) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  if ((Cpu->Cr0 & X86_CR0_TS) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_NM, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  if ((EffAddr & 63ULL) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
++    return CSM_FALSE;
++  }
++
++  CSM_U64 Rfbm = Cpu->Xcr0 & Mask;
++  CSM_U8 HdrBvBuf[8];
++  if (!CsmMemRead(M, Seg, EffAddr + 512ULL, 8u, HdrBvBuf)) {
++    return CSM_FALSE;
++  }
++  CSM_U64 OldBv = CsmReadLe64(HdrBvBuf);
++  CSM_U64 NewBv = OldBv & ~Rfbm;
++  CSM_U32 XmmCount = ((Cpu->ModeFlags & CSM_MODE_CS64) || Is64) ? 16u : 8u;
++
++  if ((Rfbm & 3ULL) != 0ULL) {
++    CSM_U8 Area[512];
++    CsmZeroMem(Area, sizeof(Area));
++    if ((Rfbm & 1ULL) != 0ULL) {
++      CsmWriteLe16(Area + 0x00, Cpu->FpuCw);
++      CsmWriteLe16(Area + 0x02, Cpu->FpuSw);
++      CSM_U8 Abridged = 0u;
++      for (CSM_U32 I = 0u; I < 8u; I++) {
++        if (((Cpu->FpuTw >> (I * 2u)) & 3u) != 3u) Abridged |= (CSM_U8)(1u << I);
++      }
++      Area[0x04] = Abridged;
++      CsmWriteLe16(Area + 0x06, Cpu->FpuOp);
++      if (Is64) {
++        CsmWriteLe64(Area + 0x08, Cpu->FpuIp);
++        CsmWriteLe64(Area + 0x10, Cpu->FpuDp);
++      } else {
++        CsmWriteLe32(Area + 0x08, (CSM_U32)Cpu->FpuIp);
++        CsmWriteLe16(Area + 0x0C, (CSM_U16)(Cpu->FpuIp >> 32));
++        CsmWriteLe32(Area + 0x10, (CSM_U32)Cpu->FpuDp);
++        CsmWriteLe16(Area + 0x14, (CSM_U16)(Cpu->FpuDp >> 32));
++      }
++      CSM_U32 Top = FpuTop(Cpu);
++      for (CSM_U32 I = 0u; I < 8u; I++) {
++        CsmStoreF80(Cpu->FpuRegs[(Top + I) & 7u], Area + 0x20 + I * 16u);
++      }
++      NewBv |= 1ULL;
++    }
++    if ((Rfbm & 2ULL) != 0ULL) {
++      CsmWriteLe32(Area + 0x18, Cpu->Mxcsr);
++      CsmWriteLe32(Area + 0x1C, 0x0000FFFFu);
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        CsmWriteLe64(Area + 0xA0 + I * 16u,      Cpu->Xmm[I].U64[0]);
++        CsmWriteLe64(Area + 0xA0 + I * 16u + 8u, Cpu->Xmm[I].U64[1]);
++      }
++      NewBv |= 2ULL;
++    }
++    if ((Rfbm & 3ULL) == 3ULL) {
++      CSM_U32 SaveLen = (XmmCount == 16u) ? 0x1A0u : 0x120u;
++      if (!CsmMemWrite(M, Seg, EffAddr, SaveLen, Area)) return CSM_FALSE;
++    } else if ((Rfbm & 1ULL) != 0ULL) {
++      if (!CsmMemWrite(M, Seg, EffAddr + 0x00, 0x18u, Area + 0x00)) return CSM_FALSE;
++      if (!CsmMemWrite(M, Seg, EffAddr + 0x20, 0x80u, Area + 0x20)) return CSM_FALSE;
++    } else {
++      if (!CsmMemWrite(M, Seg, EffAddr + 0x18, 0x08u, Area + 0x18)) return CSM_FALSE;
++      if (!CsmMemWrite(M, Seg, EffAddr + 0xA0, XmmCount * 16u, Area + 0xA0)) return CSM_FALSE;
++    }
++  }
++
++  if ((Rfbm & 4ULL) != 0ULL) {
++    CSM_BOOL YmmNonZero = CSM_FALSE;
++    for (CSM_U32 I = 0u; I < XmmCount; I++) {
++      if ((Cpu->YmmHi[I].U64[0] | Cpu->YmmHi[I].U64[1]) != 0ULL) {
++        YmmNonZero = CSM_TRUE;
++        break;
++      }
++    }
++    if (YmmNonZero || !IsOpt) {
++      CSM_U8 YBuf[256];
++      CsmZeroMem(YBuf, sizeof(YBuf));
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        CsmWriteLe64(YBuf + I * 16u,      Cpu->YmmHi[I].U64[0]);
++        CsmWriteLe64(YBuf + I * 16u + 8u, Cpu->YmmHi[I].U64[1]);
++      }
++      if (!CsmMemWrite(M, Seg, EffAddr + 576ULL, XmmCount * 16u, YBuf)) return CSM_FALSE;
++    }
++    if (YmmNonZero) {
++      NewBv |= 4ULL;
++    }
++  }
++
++  CsmWriteLe64(HdrBvBuf, NewBv);
++  return CsmMemWrite(M, Seg, EffAddr + 512ULL, 8u, HdrBvBuf);
++}
++
++CSM_BOOL CsmExecXrstor(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64,
++                       CSM_U64 Mask) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  if ((Cpu->Cr4 & X86_CR4_OSXSAVE) == 0ULL) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  if ((Cpu->Cr0 & X86_CR0_TS) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_NM, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  if ((EffAddr & 63ULL) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
++    return CSM_FALSE;
++  }
++
++  CSM_U8 Hdr[64];
++  if (!CsmMemRead(M, Seg, EffAddr + 512ULL, 64u, Hdr)) {
++    return CSM_FALSE;
++  }
++  CSM_U64 XstateBv = CsmReadLe64(Hdr + 0u);
++  CSM_U64 XcompBv  = CsmReadLe64(Hdr + 8u);
++  if (XcompBv != 0ULL || (XstateBv & ~Cpu->Xcr0) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
++    return CSM_FALSE;
++  }
++  for (CSM_U32 I = 16u; I < 64u; I++) {
++    if (Hdr[I] != 0u) {
++      CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
++      return CSM_FALSE;
++    }
++  }
++
++  CSM_U64 Rfbm     = Cpu->Xcr0 & Mask;
++  CSM_U32 XmmCount = ((Cpu->ModeFlags & CSM_MODE_CS64) || Is64) ? 16u : 8u;
++  CSM_U8  Area[512];
++  CSM_U8  YBuf[256];
++  CSM_U32 NewMxcsr = Cpu->Mxcsr;
++
++  if ((Rfbm & 7ULL) != 0ULL) {
++    CSM_U32 ReadLen = ((Rfbm & 2ULL) != 0ULL && (XstateBv & 2ULL) != 0ULL)
++                          ? ((XmmCount == 16u) ? 0x1A0u : 0x120u)
++                          : (((Rfbm & 1ULL) != 0ULL && (XstateBv & 1ULL) != 0ULL) ? 0xA0u : 0x20u);
++    if (!CsmMemRead(M, Seg, EffAddr, ReadLen, Area)) {
++      return CSM_FALSE;
++    }
++    if ((Rfbm & 6ULL) != 0ULL) {
++      NewMxcsr = CsmReadLe32(Area + 0x18);
++      if ((NewMxcsr & ~0x0000FFFFu) != 0u) {
++        CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0);
++        return CSM_FALSE;
++      }
++    }
++  }
++
++  if ((Rfbm & 4ULL) != 0ULL && (XstateBv & 4ULL) != 0ULL) {
++    if (!CsmMemRead(M, Seg, EffAddr + 576ULL, XmmCount * 16u, YBuf)) {
++      return CSM_FALSE;
++    }
++  }
++
++  // All memory reads and #GP checks succeeded — commit state atomically!
++  if ((Rfbm & 6ULL) != 0ULL) {
++    Cpu->Mxcsr = NewMxcsr;
++  }
++
++  if ((Rfbm & 1ULL) != 0ULL) {
++    if ((XstateBv & 1ULL) != 0ULL) {
++      Cpu->FpuCw = CsmReadLe16(Area + 0x00);
++      Cpu->FpuSw = CsmReadLe16(Area + 0x02);
++      Cpu->FpuOp = CsmReadLe16(Area + 0x06);
++      if (Is64) {
++        Cpu->FpuIp = CsmReadLe64(Area + 0x08);
++        Cpu->FpuDp = CsmReadLe64(Area + 0x10);
++      } else {
++        Cpu->FpuIp = (CSM_U64)CsmReadLe32(Area + 0x08) | ((CSM_U64)CsmReadLe16(Area + 0x0C) << 32);
++        Cpu->FpuDp = (CSM_U64)CsmReadLe32(Area + 0x10) | ((CSM_U64)CsmReadLe16(Area + 0x14) << 32);
++      }
++      CSM_U32 Top = FpuTop(Cpu);
++      CSM_U8 Abridged = Area[0x04];
++      Cpu->FpuTw = 0xFFFFu;
++      for (CSM_U32 I = 0u; I < 8u; I++) {
++        CSM_U32 P = (Top + I) & 7u;
++        double Val = CsmLoadF80(Area + 0x20 + I * 16u);
++        Cpu->FpuRegs[P] = Val;
++        if ((Abridged & (1u << P)) != 0) FpuSetTagVal(Cpu, P, Val);
++      }
++    } else {
++      Cpu->FpuCw = 0x037Fu;
++      Cpu->FpuSw = 0u;
++      Cpu->FpuTw = 0xFFFFu;
++      Cpu->FpuOp = 0u;
++      Cpu->FpuIp = 0ULL;
++      Cpu->FpuDp = 0ULL;
++      for (CSM_U32 I = 0u; I < 8u; I++) Cpu->FpuRegs[I] = 0.0;
++    }
++  }
++
++  if ((Rfbm & 2ULL) != 0ULL) {
++    if ((XstateBv & 2ULL) != 0ULL) {
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        Cpu->Xmm[I].U64[0] = CsmReadLe64(Area + 0xA0 + I * 16u);
++        Cpu->Xmm[I].U64[1] = CsmReadLe64(Area + 0xA0 + I * 16u + 8u);
++      }
++    } else {
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        Cpu->Xmm[I].U64[0] = 0ULL;
++        Cpu->Xmm[I].U64[1] = 0ULL;
++      }
++    }
++  }
++
++  if ((Rfbm & 4ULL) != 0ULL) {
++    if ((XstateBv & 4ULL) != 0ULL) {
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        Cpu->YmmHi[I].U64[0] = CsmReadLe64(YBuf + I * 16u);
++        Cpu->YmmHi[I].U64[1] = CsmReadLe64(YBuf + I * 16u + 8u);
++      }
++    } else {
++      for (CSM_U32 I = 0u; I < XmmCount; I++) {
++        Cpu->YmmHi[I].U64[0] = 0ULL;
++        Cpu->YmmHi[I].U64[1] = 0ULL;
++      }
++    }
++  }
++
++  return CSM_TRUE;
++}
++
+ // ---------------------------------------------------------------------------
+ // SSE / MMX Operand Helpers
+ // ---------------------------------------------------------------------------
+@@ -3731,3 +3963,5 @@ CSM_BOOL CsmExecSse(CSM_MACHINE *M, CSM_U8 Prefix66F2F3, CSM_U8 Op2, CSM_U8 Op3,
+       return CSM_FALSE;
+   }
+ }
++
++#include "AuroraCsmVex.inc"
+diff --git a/AuroraCsmVex.inc b/AuroraCsmVex.inc
+new file mode 100644
+index 0000000..355df74
+--- /dev/null
++++ b/AuroraCsmVex.inc
+@@ -0,0 +1,2052 @@
++/** @file
++  Aurora CSM - Complete VEX Instruction Executor:
++  AVX, AVX2, FMA3, F16C, BMI1, BMI2, VEX-AES-NI, and VPCLMULQDQ.
++
++  Included directly by AuroraCsmSseFpu.c so it shares the freestanding IEEE-754,
++  AES-NI, PCLMULQDQ, and memory-access helpers without external symbols.
++
++  100% freestanding C (no <math.h> or libc dependencies).
++  Copyright (c) 2026 Aurora Silicon / Brick Contributors
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++typedef union {
++  CSM_XMM  Xmm[2];
++  CSM_U8   U8[32];
++  CSM_S8   S8[32];
++  CSM_U16  U16[16];
++  CSM_S16  S16[16];
++  CSM_U32  U32[8];
++  CSM_S32  S32[8];
++  CSM_U64  U64[4];
++  CSM_S64  S64[4];
++  float    F32[8];
++  double   F64[4];
++} CSM_YMM;
++
++static inline CSM_YMM VexGetYmm(const CSM_CPU_STATE *Cpu, CSM_U8 Idx) {
++  CSM_YMM Y;
++  Y.Xmm[0] = Cpu->Xmm[Idx & 15u];
++  Y.Xmm[1] = Cpu->YmmHi[Idx & 15u];
++  return Y;
++}
++
++static inline void VexSetXmmZeroHi(CSM_CPU_STATE *Cpu, CSM_U8 Idx, CSM_XMM Lo) {
++  Cpu->Xmm[Idx & 15u] = Lo;
++  Cpu->YmmHi[Idx & 15u].U64[0] = 0ULL;
++  Cpu->YmmHi[Idx & 15u].U64[1] = 0ULL;
++}
++
++static inline void VexSetYmm(CSM_CPU_STATE *Cpu, CSM_U8 Idx, const CSM_YMM *Y, CSM_BOOL Is256) {
++  Cpu->Xmm[Idx & 15u] = Y->Xmm[0];
++  if (Is256) {
++    Cpu->YmmHi[Idx & 15u] = Y->Xmm[1];
++  } else {
++    Cpu->YmmHi[Idx & 15u].U64[0] = 0ULL;
++    Cpu->YmmHi[Idx & 15u].U64[1] = 0ULL;
++  }
++}
++
++static CSM_BOOL VexReadYmmRm(CSM_MACHINE *M, const SSE_MODRM *Mrm, CSM_U64 NextRip,
++                             CSM_U32 AddrSize, CSM_U32 Bytes, CSM_YMM *Out) {
++  CsmZeroMem(Out, sizeof(*Out));
++  if (!Mrm->IsMem) {
++    CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++    Out->Xmm[0] = Cpu->Xmm[Mrm->Rm & 15u];
++    if (Bytes > 16u) {
++      Out->Xmm[1] = Cpu->YmmHi[Mrm->Rm & 15u];
++    }
++    return CSM_TRUE;
++  }
++  CSM_U64 Ea = SseResolveEa(Mrm, NextRip, AddrSize);
++  CSM_U8 Buf[32];
++  CsmZeroMem(Buf, sizeof(Buf));
++  if (!CsmMemRead(M, Mrm->Seg, Ea, Bytes, Buf)) {
++    return CSM_FALSE;
++  }
++  for (CSM_U32 I = 0u; I < 4u; I++) {
++    Out->U64[I] = CsmReadLe64(Buf + I * 8u);
++  }
++  return CSM_TRUE;
++}
++
++static CSM_BOOL VexWriteYmmRm(CSM_MACHINE *M, const SSE_MODRM *Mrm, CSM_U64 NextRip,
++                              CSM_U32 AddrSize, CSM_U32 Bytes, const CSM_YMM *In) {
++  if (!Mrm->IsMem) {
++    VexSetYmm(CsmCurCpu(M), Mrm->Rm, In, Bytes > 16u);
++    return CSM_TRUE;
++  }
++  CSM_U64 Ea = SseResolveEa(Mrm, NextRip, AddrSize);
++  CSM_U8 Buf[32];
++  for (CSM_U32 I = 0u; I < 4u; I++) {
++    CsmWriteLe64(Buf + I * 8u, In->U64[I]);
++  }
++  return CsmMemWrite(M, Mrm->Seg, Ea, Bytes, Buf);
++}
++
++// Single-rounding IEEE-754 FMA (uses native AArch64 fmadd on arm64!)
++static inline float CsmFmaF(float A, float B, float C) {
++#if defined(__aarch64__)
++  float R;
++  __asm__ ("fmadd %s0, %s1, %s2, %s3" : "=w"(R) : "w"(A), "w"(B), "w"(C));
++  return R;
++#else
++  return (float)((double)A * (double)B + (double)C);
++#endif
++}
++
++static inline double CsmFmaD(double A, double B, double C) {
++#if defined(__aarch64__)
++  double R;
++  __asm__ ("fmadd %d0, %d1, %d2, %d3" : "=w"(R) : "w"(A), "w"(B), "w"(C));
++  return R;
++#else
++  return A * B + C;
++#endif
++}
++
++// IEEE-754 binary16 (FP16) <-> binary32 (FP32) exact F16C helpers
++static float CsmHalfToFloat(CSM_U16 H) {
++  CSM_U32 Sign = ((CSM_U32)(H & 0x8000u)) << 16;
++  CSM_U32 Exp  = (H >> 10) & 0x1Fu;
++  CSM_U32 Mant = H & 0x03FFu;
++  if (Exp == 0u) {
++    if (Mant == 0u) {
++      return CsmU32ToF(Sign);
++    }
++    // Subnormal half -> normalized float32
++    CSM_U32 E = 127u - 14u;
++    while ((Mant & 0x0400u) == 0u) {
++      Mant <<= 1;
++      E--;
++    }
++    Mant &= 0x03FFu;
++    return CsmU32ToF(Sign | (E << 23) | (Mant << 13));
++  }
++  if (Exp == 31u) {
++    if (Mant == 0u) {
++      return CsmU32ToF(Sign | 0x7F800000u);  // +/-Inf
++    }
++    // NaN -> quiet NaN preserving payload
++    return CsmU32ToF(Sign | 0x7FC00000u | (Mant << 13));
++  }
++  return CsmU32ToF(Sign | ((Exp + (127u - 15u)) << 23) | (Mant << 13));
++}
++
++static CSM_U16 CsmFloatToHalf(float F, CSM_U32 Rc) {
++  CSM_U32 U    = CsmFToU32(F);
++  CSM_U32 Sign = (U >> 16) & 0x8000u;
++  CSM_U32 Exp  = (U >> 23) & 0xFFu;
++  CSM_U32 Mant = U & 0x007FFFFFu;
++  CSM_BOOL Neg = (Sign != 0u);
++
++  if (Exp == 255u) {
++    if (Mant == 0u) {
++      return (CSM_U16)(Sign | 0x7C00u);  // +/-Inf
++    }
++    return (CSM_U16)(Sign | 0x7E00u | (Mant >> 13));  // QNaN preserving payload
++  }
++
++  CSM_S32 Unbiased = (CSM_S32)Exp - 127;
++  if (Unbiased > 15) {
++    // Overflow: RN -> Inf; RZ -> max finite; RD -> +max / -Inf; RU -> +Inf / -max
++    if (Rc == 3u || (Rc == 1u && !Neg) || (Rc == 2u && Neg)) {
++      return (CSM_U16)(Sign | 0x7BFFu);
++    }
++    return (CSM_U16)(Sign | 0x7C00u);
++  }
++
++  CSM_U32 OutExp = 0u;
++  CSM_U32 OutMant = 0u;
++  CSM_U32 Rem = 0u;
++  CSM_U32 HalfBit = 0u;
++
++  if (Unbiased < -14) {
++    // Subnormal or underflow to zero
++    if (Exp == 0u && Mant == 0u) {
++      return (CSM_U16)Sign;
++    }
++    CSM_U32 FullMant = (Exp == 0u) ? Mant : (0x00800000u | Mant);
++    CSM_S32 Shift = (Exp == 0u) ? (126 - 14 + 13) : (-14 - Unbiased + 13);
++    if (Shift >= 32) {
++      OutMant = 0u;
++      Rem = (FullMant != 0u) ? 1u : 0u;
++      HalfBit = 2u;  // Strictly less than half ULP (2^-25) -> RN rounds to 0, RU/RD rounds away!
++    } else {
++      OutMant = FullMant >> Shift;
++      CSM_U32 LowMask = (1u << Shift) - 1u;
++      Rem = FullMant & LowMask;
++      HalfBit = 1u << (Shift - 1);
++    }
++    OutExp = 0u;
++  } else {
++    OutExp  = (CSM_U32)(Unbiased + 15);
++    OutMant = Mant >> 13;
++    Rem     = Mant & 0x1FFFu;
++    HalfBit = 0x1000u;
++  }
++
++  CSM_BOOL RoundUp = CSM_FALSE;
++  if (Rem != 0u) {
++    if (Rc == 0u) {  // Round to nearest-even
++      RoundUp = (Rem > HalfBit) || (Rem == HalfBit && (OutMant & 1u) != 0u);
++    } else if (Rc == 1u) {  // Round down (-Inf)
++      RoundUp = Neg;
++    } else if (Rc == 2u) {  // Round up (+Inf)
++      RoundUp = !Neg;
++    }
++  }
++
++  CSM_U32 Res = (OutExp << 10) | OutMant;
++  if (RoundUp) {
++    Res++;
++  }
++  if (Res >= 0x7C00u) {
++    if (Rc == 3u || (Rc == 1u && !Neg) || (Rc == 2u && Neg)) {
++      return (CSM_U16)(Sign | 0x7BFFu);
++    }
++    return (CSM_U16)(Sign | 0x7C00u);
++  }
++  return (CSM_U16)(Sign | Res);
++}
++
++// Complete 32-predicate AVX VCMP helper (Intel SDM Vol. 2A Table 3-1)
++static CSM_BOOL VexCmpPredF(float A, float B, CSM_U8 Pred) {
++  CSM_BOOL U = CsmIsNanF(A) || CsmIsNanF(B);
++  switch (Pred & 0x0Fu) {
++    case 0x0: return !U && (A == B);
++    case 0x1: return !U && (A < B);
++    case 0x2: return !U && (A <= B);
++    case 0x3: return U;
++    case 0x4: return U || (A != B);
++    case 0x5: return U || !(A < B);
++    case 0x6: return U || !(A <= B);
++    case 0x7: return !U;
++    case 0x8: return U || (A == B);
++    case 0x9: return U || !(A >= B);
++    case 0xA: return U || !(A > B);
++    case 0xB: return CSM_FALSE;
++    case 0xC: return !U && (A != B);
++    case 0xD: return !U && (A >= B);
++    case 0xE: return !U && (A > B);
++    default:  return CSM_TRUE;
++  }
++}
++
++static CSM_BOOL VexCmpPredD(double A, double B, CSM_U8 Pred) {
++  CSM_BOOL U = CsmIsNanD(A) || CsmIsNanD(B);
++  switch (Pred & 0x0Fu) {
++    case 0x0: return !U && (A == B);
++    case 0x1: return !U && (A < B);
++    case 0x2: return !U && (A <= B);
++    case 0x3: return U;
++    case 0x4: return U || (A != B);
++    case 0x5: return U || !(A < B);
++    case 0x6: return U || !(A <= B);
++    case 0x7: return !U;
++    case 0x8: return U || (A == B);
++    case 0x9: return U || !(A >= B);
++    case 0xA: return U || !(A > B);
++    case 0xB: return CSM_FALSE;
++    case 0xC: return !U && (A != B);
++    case 0xD: return !U && (A >= B);
++    case 0xE: return !U && (A > B);
++    default:  return CSM_TRUE;
++  }
++}
++
++// Per-128-bit-lane SSE2/AVX2 packed integer binary op helper (reusable for L=0 and L=1!)
++static CSM_BOOL VexExecPackedIntLane(CSM_U8 Op2, CSM_XMM A, CSM_XMM B, CSM_U64 ShiftCnt, CSM_XMM *Out) {
++  CSM_XMM R;
++  R.U64[0] = R.U64[1] = 0ULL;
++  switch (Op2) {
++    case 0x60: for (int I = 0; I < 8; I++) { R.U8[2*I] = A.U8[I]; R.U8[2*I+1] = B.U8[I]; } break;
++    case 0x61: for (int I = 0; I < 4; I++) { R.U16[2*I] = A.U16[I]; R.U16[2*I+1] = B.U16[I]; } break;
++    case 0x62: for (int I = 0; I < 2; I++) { R.U32[2*I] = A.U32[I]; R.U32[2*I+1] = B.U32[I]; } break;
++    case 0x6C: R.U64[0] = A.U64[0]; R.U64[1] = B.U64[0]; break;
++    case 0x63: for (int I = 0; I < 8; I++) { R.S8[I] = SatS8(A.S16[I]); R.S8[I+8] = SatS8(B.S16[I]); } break;
++    case 0x67: for (int I = 0; I < 8; I++) { R.U8[I] = SatU8(A.S16[I]); R.U8[I+8] = SatU8(B.S16[I]); } break;
++    case 0x6B: for (int I = 0; I < 4; I++) { R.S16[I] = SatS16(A.S32[I]); R.S16[I+4] = SatS16(B.S32[I]); } break;
++    case 0x68: for (int I = 0; I < 8; I++) { R.U8[2*I] = A.U8[I+8]; R.U8[2*I+1] = B.U8[I+8]; } break;
++    case 0x69: for (int I = 0; I < 4; I++) { R.U16[2*I] = A.U16[I+4]; R.U16[2*I+1] = B.U16[I+4]; } break;
++    case 0x6A: for (int I = 0; I < 2; I++) { R.U32[2*I] = A.U32[I+2]; R.U32[2*I+1] = B.U32[I+2]; } break;
++    case 0x6D: R.U64[0] = A.U64[1]; R.U64[1] = B.U64[1]; break;
++    case 0x64: for (int I = 0; I < 16; I++) R.U8[I] = (A.S8[I] > B.S8[I]) ? 0xFFu : 0u; break;
++    case 0x65: for (int I = 0; I < 8; I++)  R.U16[I] = (A.S16[I] > B.S16[I]) ? 0xFFFFu : 0u; break;
++    case 0x66: for (int I = 0; I < 4; I++)  R.U32[I] = (A.S32[I] > B.S32[I]) ? 0xFFFFFFFFu : 0u; break;
++    case 0x74: for (int I = 0; I < 16; I++) R.U8[I] = (A.U8[I] == B.U8[I]) ? 0xFFu : 0u; break;
++    case 0x75: for (int I = 0; I < 8; I++)  R.U16[I] = (A.U16[I] == B.U16[I]) ? 0xFFFFu : 0u; break;
++    case 0x76: for (int I = 0; I < 4; I++)  R.U32[I] = (A.U32[I] == B.U32[I]) ? 0xFFFFFFFFu : 0u; break;
++    case 0xD1: for (int I = 0; I < 8; I++)  R.U16[I] = (ShiftCnt >= 16) ? 0u : (CSM_U16)(A.U16[I] >> ShiftCnt); break;
++    case 0xD2: for (int I = 0; I < 4; I++)  R.U32[I] = (ShiftCnt >= 32) ? 0u : (A.U32[I] >> ShiftCnt); break;
++    case 0xD3: for (int I = 0; I < 2; I++)  R.U64[I] = (ShiftCnt >= 64) ? 0ULL : (A.U64[I] >> ShiftCnt); break;
++    case 0xE1: { CSM_U32 C = (ShiftCnt >= 16) ? 16u : (CSM_U32)ShiftCnt; for (int I = 0; I < 8; I++) R.S16[I] = ArithShiftRight16(A.S16[I], C); break; }
++    case 0xE2: { CSM_U32 C = (ShiftCnt >= 32) ? 32u : (CSM_U32)ShiftCnt; for (int I = 0; I < 4; I++) R.S32[I] = ArithShiftRight32(A.S32[I], C); break; }
++    case 0xF1: for (int I = 0; I < 8; I++)  R.U16[I] = (ShiftCnt >= 16) ? 0u : (CSM_U16)(A.U16[I] << ShiftCnt); break;
++    case 0xF2: for (int I = 0; I < 4; I++)  R.U32[I] = (ShiftCnt >= 32) ? 0u : (A.U32[I] << ShiftCnt); break;
++    case 0xF3: for (int I = 0; I < 2; I++)  R.U64[I] = (ShiftCnt >= 64) ? 0ULL : (A.U64[I] << ShiftCnt); break;
++    case 0xD4: for (int I = 0; I < 2; I++)  R.U64[I] = A.U64[I] + B.U64[I]; break;
++    case 0xD5: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)((CSM_S32)A.S16[I] * (CSM_S32)B.S16[I]); break;
++    case 0xD8: for (int I = 0; I < 16; I++) R.U8[I] = (A.U8[I] > B.U8[I]) ? (CSM_U8)(A.U8[I] - B.U8[I]) : 0u; break;
++    case 0xD9: for (int I = 0; I < 8; I++)  R.U16[I] = (A.U16[I] > B.U16[I]) ? (CSM_U16)(A.U16[I] - B.U16[I]) : 0u; break;
++    case 0xDA: for (int I = 0; I < 16; I++) R.U8[I] = (A.U8[I] < B.U8[I]) ? A.U8[I] : B.U8[I]; break;
++    case 0xDB: R.U64[0] = A.U64[0] & B.U64[0]; R.U64[1] = A.U64[1] & B.U64[1]; break;
++    case 0xDC: for (int I = 0; I < 16; I++) R.U8[I] = SatU8((CSM_S32)A.U8[I] + (CSM_S32)B.U8[I]); break;
++    case 0xDD: for (int I = 0; I < 8; I++)  R.U16[I] = SatU16((CSM_S32)A.U16[I] + (CSM_S32)B.U16[I]); break;
++    case 0xDE: for (int I = 0; I < 16; I++) R.U8[I] = (A.U8[I] > B.U8[I]) ? A.U8[I] : B.U8[I]; break;
++    case 0xDF: R.U64[0] = (~A.U64[0]) & B.U64[0]; R.U64[1] = (~A.U64[1]) & B.U64[1]; break;
++    case 0xE0: for (int I = 0; I < 16; I++) R.U8[I] = (CSM_U8)(((CSM_U32)A.U8[I] + (CSM_U32)B.U8[I] + 1u) >> 1); break;
++    case 0xE3: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)(((CSM_U32)A.U16[I] + (CSM_U32)B.U16[I] + 1u) >> 1); break;
++    case 0xE4: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)(((CSM_U32)A.U16[I] * (CSM_U32)B.U16[I]) >> 16); break;
++    case 0xE5: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)((CSM_U32)((CSM_S32)A.S16[I] * (CSM_S32)B.S16[I]) >> 16); break;
++    case 0xE8: for (int I = 0; I < 16; I++) R.S8[I] = SatS8((CSM_S32)A.S8[I] - (CSM_S32)B.S8[I]); break;
++    case 0xE9: for (int I = 0; I < 8; I++)  R.S16[I] = SatS16((CSM_S32)A.S16[I] - (CSM_S32)B.S16[I]); break;
++    case 0xEA: for (int I = 0; I < 8; I++)  R.S16[I] = (A.S16[I] < B.S16[I]) ? A.S16[I] : B.S16[I]; break;
++    case 0xEB: R.U64[0] = A.U64[0] | B.U64[0]; R.U64[1] = A.U64[1] | B.U64[1]; break;
++    case 0xEC: for (int I = 0; I < 16; I++) R.S8[I] = SatS8((CSM_S32)A.S8[I] + (CSM_S32)B.S8[I]); break;
++    case 0xED: for (int I = 0; I < 8; I++)  R.S16[I] = SatS16((CSM_S32)A.S16[I] + (CSM_S32)B.S16[I]); break;
++    case 0xEE: for (int I = 0; I < 8; I++)  R.S16[I] = (A.S16[I] > B.S16[I]) ? A.S16[I] : B.S16[I]; break;
++    case 0xEF: R.U64[0] = A.U64[0] ^ B.U64[0]; R.U64[1] = A.U64[1] ^ B.U64[1]; break;
++    case 0xF4: R.U64[0] = (CSM_U64)A.U32[0] * (CSM_U64)B.U32[0]; R.U64[1] = (CSM_U64)A.U32[2] * (CSM_U64)B.U32[2]; break;
++    case 0xF5: for (int I = 0; I < 4; I++) R.S32[I] = (CSM_S32)A.S16[2*I] * (CSM_S32)B.S16[2*I] + (CSM_S32)A.S16[2*I+1] * (CSM_S32)B.S16[2*I+1]; break;
++    case 0xF6:
++      for (int G = 0; G < 2; G++) {
++        CSM_U32 Sum = 0u;
++        for (int I = 0; I < 8; I++) {
++          CSM_S32 D = (CSM_S32)A.U8[G*8 + I] - (CSM_S32)B.U8[G*8 + I];
++          Sum += (CSM_U32)(D < 0 ? -D : D);
++        }
++        R.U64[G] = Sum;
++      }
++      break;
++    case 0xF8: for (int I = 0; I < 16; I++) R.U8[I] = (CSM_U8)(A.U8[I] - B.U8[I]); break;
++    case 0xF9: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)(A.U16[I] - B.U16[I]); break;
++    case 0xFA: for (int I = 0; I < 4; I++)  R.U32[I] = A.U32[I] - B.U32[I]; break;
++    case 0xFB: for (int I = 0; I < 2; I++)  R.U64[I] = A.U64[I] - B.U64[I]; break;
++    case 0xFC: for (int I = 0; I < 16; I++) R.U8[I] = (CSM_U8)(A.U8[I] + B.U8[I]); break;
++    case 0xFD: for (int I = 0; I < 8; I++)  R.U16[I] = (CSM_U16)(A.U16[I] + B.U16[I]); break;
++    case 0xFE: for (int I = 0; I < 4; I++)  R.U32[I] = A.U32[I] + B.U32[I]; break;
++    default: return CSM_FALSE;
++  }
++  *Out = R;
++  return CSM_TRUE;
++}
++
++// Per-128-bit-lane 0F 38 SSSE3/SSE4.1/SSE4.2/AVX2 binary op helper
++static CSM_BOOL VexExec0F38Lane(CSM_U8 Op, CSM_XMM A, CSM_XMM B, CSM_XMM *Out) {
++  CSM_XMM R;
++  R.U64[0] = R.U64[1] = 0ULL;
++  switch (Op) {
++    case 0x00: for (int I = 0; I < 16; I++) R.U8[I] = (B.U8[I] & 0x80u) ? 0u : A.U8[B.U8[I] & 15u]; break;
++    case 0x01: for (int I = 0; I < 4; I++) { R.U16[I] = (CSM_U16)(A.U16[2*I] + A.U16[2*I+1]); R.U16[I+4] = (CSM_U16)(B.U16[2*I] + B.U16[2*I+1]); } break;
++    case 0x02: for (int I = 0; I < 2; I++) { R.U32[I] = A.U32[2*I] + A.U32[2*I+1]; R.U32[I+2] = B.U32[2*I] + B.U32[2*I+1]; } break;
++    case 0x03: for (int I = 0; I < 4; I++) { R.S16[I] = SatS16((CSM_S32)A.S16[2*I] + (CSM_S32)A.S16[2*I+1]); R.S16[I+4] = SatS16((CSM_S32)B.S16[2*I] + (CSM_S32)B.S16[2*I+1]); } break;
++    case 0x04: for (int I = 0; I < 8; I++) R.S16[I] = SatS16((CSM_S32)A.U8[2*I]*(CSM_S32)B.S8[2*I] + (CSM_S32)A.U8[2*I+1]*(CSM_S32)B.S8[2*I+1]); break;
++    case 0x05: for (int I = 0; I < 4; I++) { R.U16[I] = (CSM_U16)(A.U16[2*I] - A.U16[2*I+1]); R.U16[I+4] = (CSM_U16)(B.U16[2*I] - B.U16[2*I+1]); } break;
++    case 0x06: for (int I = 0; I < 2; I++) { R.U32[I] = A.U32[2*I] - A.U32[2*I+1]; R.U32[I+2] = B.U32[2*I] - B.U32[2*I+1]; } break;
++    case 0x07: for (int I = 0; I < 4; I++) { R.S16[I] = SatS16((CSM_S32)A.S16[2*I] - (CSM_S32)A.S16[2*I+1]); R.S16[I+4] = SatS16((CSM_S32)B.S16[2*I] - (CSM_S32)B.S16[2*I+1]); } break;
++    case 0x08: for (int I = 0; I < 16; I++) R.S8[I] = (B.S8[I] < 0) ? (CSM_S8)(0u - A.U8[I]) : (B.S8[I] == 0 ? 0 : A.S8[I]); break;
++    case 0x09: for (int I = 0; I < 8; I++)  R.S16[I] = (B.S16[I] < 0) ? (CSM_S16)(0u - A.U16[I]) : (B.S16[I] == 0 ? 0 : A.S16[I]); break;
++    case 0x0A: for (int I = 0; I < 4; I++)  R.S32[I] = (B.S32[I] < 0) ? (CSM_S32)(0u - A.U32[I]) : (B.S32[I] == 0 ? 0 : A.S32[I]); break;
++    case 0x0B: for (int I = 0; I < 8; I++)  R.S16[I] = (CSM_S16)ArithShiftRight32(ArithShiftRight32((CSM_S32)A.S16[I]*(CSM_S32)B.S16[I], 14) + 1, 1); break;
++    case 0x0C: for (int I = 0; I < 4; I++)  R.U32[I] = A.U32[B.U32[I] & 3u]; break;          // VPERMILPS var
++    case 0x0D: for (int I = 0; I < 2; I++)  R.U64[I] = A.U64[(B.U64[I] >> 1) & 1u]; break;   // VPERMILPD var (bit 1!)
++    case 0x1C: for (int I = 0; I < 16; I++) R.U8[I] = (B.S8[I] < 0) ? (CSM_U8)(0u - B.U8[I]) : B.U8[I]; break;
++    case 0x1D: for (int I = 0; I < 8; I++)  R.U16[I] = (B.S16[I] < 0) ? (CSM_U16)(0u - B.U16[I]) : B.U16[I]; break;
++    case 0x1E: for (int I = 0; I < 4; I++)  R.U32[I] = (B.S32[I] < 0) ? (0u - B.U32[I]) : B.U32[I]; break;
++    case 0x28: R.S64[0] = (CSM_S64)A.S32[0] * (CSM_S64)B.S32[0]; R.S64[1] = (CSM_S64)A.S32[2] * (CSM_S64)B.S32[2]; break;
++    case 0x29: R.U64[0] = (A.U64[0] == B.U64[0]) ? ~0ULL : 0ULL; R.U64[1] = (A.U64[1] == B.U64[1]) ? ~0ULL : 0ULL; break;
++    case 0x2B: for (int I = 0; I < 4; I++) { R.U16[I] = SatU16(A.S32[I]); R.U16[I+4] = SatU16(B.S32[I]); } break;
++    case 0x37: R.U64[0] = (A.S64[0] > B.S64[0]) ? ~0ULL : 0ULL; R.U64[1] = (A.S64[1] > B.S64[1]) ? ~0ULL : 0ULL; break;
++    case 0x38: for (int I = 0; I < 16; I++) R.S8[I] = (A.S8[I] < B.S8[I]) ? A.S8[I] : B.S8[I]; break;
++    case 0x39: for (int I = 0; I < 4; I++)  R.S32[I] = (A.S32[I] < B.S32[I]) ? A.S32[I] : B.S32[I]; break;
++    case 0x3A: for (int I = 0; I < 8; I++)  R.U16[I] = (A.U16[I] < B.U16[I]) ? A.U16[I] : B.U16[I]; break;
++    case 0x3B: for (int I = 0; I < 4; I++)  R.U32[I] = (A.U32[I] < B.U32[I]) ? A.U32[I] : B.U32[I]; break;
++    case 0x3C: for (int I = 0; I < 16; I++) R.S8[I] = (A.S8[I] > B.S8[I]) ? A.S8[I] : B.S8[I]; break;
++    case 0x3D: for (int I = 0; I < 4; I++)  R.S32[I] = (A.S32[I] > B.S32[I]) ? A.S32[I] : B.S32[I]; break;
++    case 0x3E: for (int I = 0; I < 8; I++)  R.U16[I] = (A.U16[I] > B.U16[I]) ? A.U16[I] : B.U16[I]; break;
++    case 0x3F: for (int I = 0; I < 4; I++)  R.U32[I] = (A.U32[I] > B.U32[I]) ? A.U32[I] : B.U32[I]; break;
++    case 0x40: for (int I = 0; I < 4; I++)  R.U32[I] = A.U32[I] * B.U32[I]; break;
++    case 0x41: {
++      CSM_U16 MinV = B.U16[0], MinI = 0u;
++      for (CSM_U16 I = 1u; I < 8u; I++) { if (B.U16[I] < MinV) { MinV = B.U16[I]; MinI = I; } }
++      R.U16[0] = MinV; R.U16[1] = MinI;
++      break;
++    }
++    default: return CSM_FALSE;
++  }
++  *Out = R;
++  return CSM_TRUE;
++}
++
++// ---------------------------------------------------------------------------
++// BMI1 & BMI2 GPR VEX Executor (does NOT require OSXSAVE/XCR0 or CR0.TS==0!)
++// ---------------------------------------------------------------------------
++
++static CSM_BOOL VexExecBmi(CSM_MACHINE *M, CSM_U8 Map, CSM_U8 Pp, CSM_U8 Op,
++                           CSM_U8 Vvvv, CSM_BOOL VexW, CSM_BOOL VexL,
++                           CSM_U8 VexRex, CSM_U64 *CurRip, X86_SEG_ID SegOvr, CSM_U32 AddrSize) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  CSM_BOOL Is64 = (Cpu->ModeFlags & CSM_MODE_CS64) != 0;
++  if (VexL) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  CSM_BOOL Is64Op = Is64 && VexW;
++  CSM_U32  Bytes  = Is64Op ? 8u : 4u;
++  CSM_U32  Bits   = Is64Op ? 64u : 32u;
++  CSM_U64  Mask   = Is64Op ? ~0ULL : 0xFFFFFFFFULL;
++
++  SSE_MODRM Mrm;
++  if (!SseDecodeModRm(M, CurRip, AddrSize, VexRex, SegOvr, &Mrm)) return CSM_FALSE;
++
++  // RORX (VEX.LZ.F2.0F3A.W0/W1 F0 /r ib)
++  if (Map == 3u && Pp == 3u && Op == 0xF0u) {
++    CSM_U8 Imm;
++    if (!SseFetch8(M, CurRip, &Imm)) return CSM_FALSE;
++    CSM_U64 Src;
++    if (!SseReadGprRm(M, &Mrm, *CurRip, AddrSize, Bytes, &Src)) return CSM_FALSE;
++    Src &= Mask;
++    CSM_U32 Cnt = (CSM_U32)Imm & (Bits - 1u);
++    CSM_U64 Res = (Cnt == 0u) ? Src : (((Src >> Cnt) | (Src << (Bits - Cnt))) & Mask);
++    Cpu->Regs[Mrm.Reg] = Res;
++    return CSM_TRUE;
++  }
++
++  CSM_U64 NextRip = *CurRip;
++  CSM_U64 RmVal;
++  if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, Bytes, &RmVal)) return CSM_FALSE;
++  RmVal &= Mask;
++  CSM_U64 VVal = Cpu->Regs[Vvvv] & Mask;
++
++  if (Map == 2u && Pp == 0u) {
++    if (Op == 0xF2u) {  // ANDN r, vvvv, r/m
++      CSM_U64 Res = (~VVal) & RmVal & Mask;
++      Cpu->Regs[Mrm.Reg] = Res;
++      Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_OF | X86_FLAG_SF | X86_FLAG_ZF | X86_FLAG_PF | X86_FLAG_AF);
++      if (Res == 0ULL) Cpu->Rflags |= X86_FLAG_ZF;
++      if ((Res >> (Bits - 1u)) & 1ULL) Cpu->Rflags |= X86_FLAG_SF;
++      return CSM_TRUE;
++    }
++    if (Op == 0xF3u) {  // BLSR(/1), BLSMSK(/2), BLSI(/3) -> dst = Vvvv!
++      CSM_U64 Res = 0ULL;
++      CSM_BOOL Cf = CSM_FALSE;
++      if (Mrm.RawReg == 1u) {
++        Res = RmVal & (RmVal - 1ULL);
++        Cf  = (RmVal == 0ULL);
++      } else if (Mrm.RawReg == 2u) {
++        Res = (RmVal ^ (RmVal - 1ULL)) & Mask;
++        Cf  = (RmVal == 0ULL);
++      } else if (Mrm.RawReg == 3u) {
++        Res = (RmVal & (0ULL - RmVal)) & Mask;
++        Cf  = (RmVal != 0ULL);
++      } else {
++        CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++        return CSM_FALSE;
++      }
++      Cpu->Regs[Vvvv] = Res;
++      Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_OF | X86_FLAG_SF | X86_FLAG_ZF | X86_FLAG_PF | X86_FLAG_AF);
++      if (Cf) Cpu->Rflags |= X86_FLAG_CF;
++      if (Res == 0ULL) Cpu->Rflags |= X86_FLAG_ZF;
++      if ((Res >> (Bits - 1u)) & 1ULL) Cpu->Rflags |= X86_FLAG_SF;
++      return CSM_TRUE;
++    }
++    if (Op == 0xF5u) {  // BZHI r, r/m, vvvv
++      CSM_U32 Idx = (CSM_U32)(VVal & 0xFFu);
++      CSM_U64 Res = (Idx >= Bits) ? RmVal : (RmVal & ((1ULL << Idx) - 1ULL));
++      Cpu->Regs[Mrm.Reg] = Res;
++      Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_OF | X86_FLAG_SF | X86_FLAG_ZF | X86_FLAG_PF | X86_FLAG_AF);
++      if (Idx >= Bits) Cpu->Rflags |= X86_FLAG_CF;
++      if (Res == 0ULL) Cpu->Rflags |= X86_FLAG_ZF;
++      if ((Res >> (Bits - 1u)) & 1ULL) Cpu->Rflags |= X86_FLAG_SF;
++      return CSM_TRUE;
++    }
++    if (Op == 0xF7u) {  // BEXTR r, r/m, vvvv
++      CSM_U32 Start = (CSM_U32)(VVal & 0xFFu);
++      CSM_U32 Len   = (CSM_U32)((VVal >> 8) & 0xFFu);
++      CSM_U64 Res = 0ULL;
++      if (Start < Bits && Len > 0u) {
++        CSM_U64 Shifted = RmVal >> Start;
++        Res = (Len >= Bits) ? Shifted : (Shifted & ((1ULL << Len) - 1ULL));
++      }
++      Cpu->Regs[Mrm.Reg] = Res;
++      Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_OF | X86_FLAG_SF | X86_FLAG_ZF | X86_FLAG_PF | X86_FLAG_AF);
++      if (Res == 0ULL) Cpu->Rflags |= X86_FLAG_ZF;
++      return CSM_TRUE;
++    }
++  }
++
++  if (Map == 2u && Op == 0xF7u) {
++    CSM_U32 Cnt = (CSM_U32)(VVal & (Bits - 1u));
++    CSM_U64 Res;
++    if (Pp == 1u) {         // SHLX (66)
++      Res = (RmVal << Cnt) & Mask;
++    } else if (Pp == 2u) {  // SARX (F3)
++      if (Is64Op) {
++        CSM_S64 S = (CSM_S64)RmVal;
++        Res = (Cnt == 0u) ? RmVal : ((RmVal >> Cnt) | ((S < 0) ? (~0ULL << (64u - Cnt)) : 0ULL));
++      } else {
++        Res = (CSM_U64)(CSM_U32)ArithShiftRight32((CSM_S32)(CSM_U32)RmVal, Cnt);
++      }
++    } else if (Pp == 3u) {  // SHRX (F2)
++      Res = RmVal >> Cnt;
++    } else {
++      CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++      return CSM_FALSE;
++    }
++    Cpu->Regs[Mrm.Reg] = Res;
++    return CSM_TRUE;
++  }
++
++  if (Map == 2u && Op == 0xF6u && Pp == 3u) {  // MULX r1(Reg), r2(Vvvv), r/m (implicit RDX!)
++    CSM_U64 MulA = Cpu->Regs[X86_RDX] & Mask;
++    CSM_U64 Lo, Hi;
++    if (Is64Op) {
++      __uint128_t Prod = (__uint128_t)MulA * (__uint128_t)RmVal;
++      Lo = (CSM_U64)Prod;
++      Hi = (CSM_U64)(Prod >> 64);
++    } else {
++      CSM_U64 Prod = MulA * RmVal;
++      Lo = (CSM_U32)Prod;
++      Hi = (CSM_U32)(Prod >> 32);
++    }
++    Cpu->Regs[Vvvv]    = Lo;
++    Cpu->Regs[Mrm.Reg] = Hi;  // SDM: if Reg == Vvvv, Reg receives Hi
++    return CSM_TRUE;
++  }
++
++  if (Map == 2u && Op == 0xF5u && (Pp == 2u || Pp == 3u)) {  // PEXT (F3) / PDEP (F2)
++    CSM_U64 Res = 0ULL;
++    CSM_U32 K = 0u;
++    if (Pp == 2u) {  // PEXT: extract bits of VVal where RmVal has 1s
++      for (CSM_U32 I = 0u; I < Bits; I++) {
++        if ((RmVal >> I) & 1ULL) {
++          if ((VVal >> I) & 1ULL) Res |= (1ULL << K);
++          K++;
++        }
++      }
++    } else {  // PDEP: deposit low bits of VVal into bit positions where RmVal has 1s
++      for (CSM_U32 I = 0u; I < Bits; I++) {
++        if ((RmVal >> I) & 1ULL) {
++          if ((VVal >> K) & 1ULL) Res |= (1ULL << I);
++          K++;
++        }
++      }
++    }
++    Cpu->Regs[Mrm.Reg] = Res & Mask;
++    return CSM_TRUE;
++  }
++
++  CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++  return CSM_FALSE;
++}
++
++// ---------------------------------------------------------------------------
++// AVX2 VSIB Gather Executor (0F 38 90..93)
++// ---------------------------------------------------------------------------
++
++static CSM_BOOL VexExecGather(CSM_MACHINE *M, CSM_U8 Op, CSM_U8 Vvvv, CSM_BOOL VexW,
++                              CSM_BOOL VexL, CSM_U8 VexRex, CSM_U64 *CurRip,
++                              X86_SEG_ID SegOvr, CSM_U32 AddrSize) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  CSM_BOOL Is64 = (Cpu->ModeFlags & CSM_MODE_CS64) != 0;
++  CSM_U8 ModRm;
++  if (!SseFetch8(M, CurRip, &ModRm)) return CSM_FALSE;
++  CSM_U8 Mod    = (ModRm >> 6) & 3u;
++  CSM_U8 RawReg = (ModRm >> 3) & 7u;
++  CSM_U8 RawRm  = ModRm & 7u;
++  // VSIB REQUIRES Mod != 3 and RawRm == 4 (SIB byte present)
++  if (Mod == 3u || RawRm != 4u) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  CSM_U8 Sib;
++  if (!SseFetch8(M, CurRip, &Sib)) return CSM_FALSE;
++  CSM_U8 Scale   = (Sib >> 6) & 3u;
++  CSM_U8 IdxReg  = (CSM_U8)(((Sib >> 3) & 7u) | ((Is64 && (VexRex & 2u)) ? 8u : 0u));
++  CSM_U8 BaseRaw = Sib & 7u;
++  CSM_U8 BaseReg = (CSM_U8)(BaseRaw | ((Is64 && (VexRex & 1u)) ? 8u : 0u));
++  CSM_U8 DstReg  = (CSM_U8)(RawReg | ((Is64 && (VexRex & 4u)) ? 8u : 0u));
++
++  // SDM: Dest, Mask(Vvvv), and Index registers must all be distinct!
++  if (DstReg == Vvvv || DstReg == IdxReg || Vvvv == IdxReg) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  CSM_BOOL HasBase = CSM_TRUE;
++  CSM_S64  Disp    = 0;
++  if (Mod == 0u && BaseRaw == 5u) {
++    HasBase = CSM_FALSE;
++    CSM_U32 D32;
++    if (!SseFetch32(M, CurRip, &D32)) return CSM_FALSE;
++    Disp = (CSM_S64)(CSM_S32)D32;
++  } else if (Mod == 1u) {
++    CSM_U8 D8;
++    if (!SseFetch8(M, CurRip, &D8)) return CSM_FALSE;
++    Disp = (CSM_S64)(CSM_S8)D8;
++  } else if (Mod == 2u) {
++    CSM_U32 D32;
++    if (!SseFetch32(M, CurRip, &D32)) return CSM_FALSE;
++    Disp = (CSM_S64)(CSM_S32)D32;
++  }
++
++  X86_SEG_ID Seg = ((CSM_U32)SegOvr <= 5u) ? SegOvr :
++                   ((HasBase && (BaseReg == X86_RSP || BaseReg == X86_RBP)) ? X86_SEG_SS : X86_SEG_DS);
++  CSM_U64 BaseVal = HasBase ? Cpu->Regs[BaseReg] : 0ULL;
++  CSM_U64 AddrMask = (AddrSize == 8u) ? ~0ULL : 0xFFFFFFFFULL;
++
++  CSM_BOOL Idx64  = (Op == 0x91u || Op == 0x93u);
++  CSM_BOOL Data64 = VexW;
++  CSM_U32  Count;
++  if (!Idx64 && !Data64)      Count = VexL ? 8u : 4u;  // DD / DPS
++  else if (!Idx64 && Data64)  Count = VexL ? 4u : 2u;  // DQ / DPD
++  else if (Idx64 && !Data64)  Count = VexL ? 4u : 2u;  // QD / QPS (writes low 128!)
++  else                        Count = VexL ? 4u : 2u;  // QQ / QPD
++
++  CSM_YMM Dst  = VexGetYmm(Cpu, DstReg);
++  CSM_YMM Msk  = VexGetYmm(Cpu, Vvvv);
++  CSM_YMM Idx  = VexGetYmm(Cpu, IdxReg);
++
++  for (CSM_U32 I = 0u; I < Count; I++) {
++    CSM_BOOL Active = Data64 ? ((Msk.U64[I] >> 63) != 0ULL) : ((Msk.U32[I] >> 31) != 0u);
++    if (!Active) continue;
++    CSM_S64 IdxVal = Idx64 ? Idx.S64[I] : (CSM_S64)Idx.S32[I];
++    CSM_U64 Ea = (BaseVal + ((CSM_U64)IdxVal << Scale) + (CSM_U64)Disp) & AddrMask;
++    CSM_U8 Buf[8];
++    if (!CsmMemRead(M, Seg, Ea, Data64 ? 8u : 4u, Buf)) {
++      // Fault mid-gather: commit partial progress and zero already-completed mask bits!
++      VexSetYmm(Cpu, DstReg, &Dst, VexL && !(Idx64 && !Data64));
++      VexSetYmm(Cpu, Vvvv,   &Msk, VexL && !(Idx64 && !Data64));
++      return CSM_FALSE;
++    }
++    if (Data64) {
++      Dst.U64[I] = CsmReadLe64(Buf);
++      Msk.U64[I] = 0ULL;
++    } else {
++      Dst.U32[I] = CsmReadLe32(Buf);
++      Msk.U32[I] = 0u;
++    }
++  }
++
++  // Zero unused upper bits of Dst and completely zero Mask(Vvvv)
++  if (Idx64 && !Data64) {
++    if (!VexL) { Dst.U32[2] = 0u; Dst.U32[3] = 0u; }
++    Dst.Xmm[1].U64[0] = 0ULL; Dst.Xmm[1].U64[1] = 0ULL;
++  }
++  VexSetYmm(Cpu, DstReg, &Dst, VexL && !(Idx64 && !Data64));
++  CSM_YMM Zero;
++  CsmZeroMem(&Zero, sizeof(Zero));
++  VexSetYmm(Cpu, Vvvv, &Zero, CSM_TRUE);
++  return CSM_TRUE;
++}
++
++// ---------------------------------------------------------------------------
++// FMA3 Executor (0F 38 96..BF, W0=PS/SS, W1=PD/SD, L0=128, L1=256)
++// ---------------------------------------------------------------------------
++
++static CSM_BOOL VexExecFma3(CSM_MACHINE *M, CSM_U8 Op, CSM_U8 Vvvv, CSM_BOOL VexW,
++                            CSM_BOOL VexL, CSM_U8 VexRex, CSM_U64 *CurRip,
++                            X86_SEG_ID SegOvr, CSM_U32 AddrSize) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  SSE_MODRM Mrm;
++  if (!SseDecodeModRm(M, CurRip, AddrSize, VexRex, SegOvr, &Mrm)) return CSM_FALSE;
++  CSM_U64 NextRip = *CurRip;
++
++  CSM_U8 Lo = Op & 0x0Fu;
++  CSM_U8 Hi = (Op >> 4) & 0x0Fu;  // 9 = 132, A = 213, B = 231
++  if (Lo < 6u || Hi < 9u || Hi > 0xBu) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  CSM_BOOL IsScalar = (Lo == 9u || Lo == 0xBu || Lo == 0xDu || Lo == 0xFu);
++  CSM_BOOL IsDouble = VexW;
++  CSM_U32  MemBytes = IsScalar ? (IsDouble ? 8u : 4u) : (VexL ? 32u : 16u);
++
++  CSM_YMM Op1 = VexGetYmm(Cpu, Mrm.Reg);
++  CSM_YMM Op2 = VexGetYmm(Cpu, Vvvv);
++  CSM_YMM Op3;
++  if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, MemBytes, &Op3)) return CSM_FALSE;
++
++  const CSM_YMM *A = (Hi == 9u) ? &Op1 : &Op2;
++  const CSM_YMM *B = (Hi == 0xAu) ? &Op1 : &Op3;
++  const CSM_YMM *C = (Hi == 9u) ? &Op2 : ((Hi == 0xAu) ? &Op3 : &Op1);
++
++  CSM_YMM R;
++  CsmZeroMem(&R, sizeof(R));
++  if (IsScalar) {
++    R.Xmm[0] = Op2.Xmm[0];  // Scalar FMA3 preserves upper lanes of Vvvv, zeros YmmHi!
++  }
++
++  CSM_BOOL NegProd = (Lo == 0xCu || Lo == 0xDu || Lo == 0xEu || Lo == 0xFu);
++  CSM_BOOL SubC    = (Lo == 0xAu || Lo == 0xBu || Lo == 0xEu || Lo == 0xFu);
++  CSM_BOOL AltAdd  = (Lo == 6u);  // FMADDSUB: odd=+c, even=-c
++  CSM_BOOL AltSub  = (Lo == 7u);  // FMSUBADD: odd=-c, even=+c
++
++  if (IsDouble) {
++    CSM_U32 N = IsScalar ? 1u : (VexL ? 4u : 2u);
++    for (CSM_U32 I = 0u; I < N; I++) {
++      double Xa = NegProd ? -A->F64[I] : A->F64[I];
++      double Xb = B->F64[I];
++      double Xc = C->F64[I];
++      CSM_BOOL NegC = SubC || (AltAdd && ((I & 1u) == 0u)) || (AltSub && ((I & 1u) != 0u));
++      if (NegC) Xc = -Xc;
++      R.F64[I] = CsmFmaD(Xa, Xb, Xc);
++    }
++  } else {
++    CSM_U32 N = IsScalar ? 1u : (VexL ? 8u : 4u);
++    for (CSM_U32 I = 0u; I < N; I++) {
++      float Xa = NegProd ? -A->F32[I] : A->F32[I];
++      float Xb = B->F32[I];
++      float Xc = C->F32[I];
++      CSM_BOOL NegC = SubC || (AltAdd && ((I & 1u) == 0u)) || (AltSub && ((I & 1u) != 0u));
++      if (NegC) Xc = -Xc;
++      R.F32[I] = CsmFmaF(Xa, Xb, Xc);
++    }
++  }
++
++  VexSetYmm(Cpu, Mrm.Reg, &R, !IsScalar && VexL);
++  return CSM_TRUE;
++}
++
++// ---------------------------------------------------------------------------
++// VEX Map 2 (0F 38 xx) SIMD Executor
++// ---------------------------------------------------------------------------
++
++static CSM_BOOL VexExec0F38(CSM_MACHINE *M, CSM_U8 Pp, CSM_U8 Op, CSM_U8 Vvvv,
++                            CSM_BOOL VexW, CSM_BOOL VexL, CSM_U8 VexRex,
++                            CSM_U64 *CurRip, X86_SEG_ID SegOvr, CSM_U32 AddrSize) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  if (Pp != 1u) {  // All SIMD 0F 38 VEX ops use mandatory 66 (pp=1)
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  // FMA3 (96..BF)
++  if ((Op >= 0x96u && Op <= 0x9Fu) || (Op >= 0xA6u && Op <= 0xAFu) || (Op >= 0xB6u && Op <= 0xBFu)) {
++    return VexExecFma3(M, Op, Vvvv, VexW, VexL, VexRex, CurRip, SegOvr, AddrSize);
++  }
++
++  // AVX2 VSIB Gathers (90..93)
++  if (Op >= 0x90u && Op <= 0x93u) {
++    return VexExecGather(M, Op, Vvvv, VexW, VexL, VexRex, CurRip, SegOvr, AddrSize);
++  }
++
++  SSE_MODRM Mrm;
++  if (!SseDecodeModRm(M, CurRip, AddrSize, VexRex, SegOvr, &Mrm)) return CSM_FALSE;
++  CSM_U64 NextRip = *CurRip;
++  CSM_U32 Lanes   = VexL ? 2u : 1u;
++  CSM_U32 VecSz   = VexL ? 32u : 16u;
++
++  // VCVTPH2PS (F16C: 66 0F 38 13)
++  if (Op == 0x13u) {
++    CSM_YMM S, R;
++    CsmZeroMem(&R, sizeof(R));
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VexL ? 16u : 8u, &S)) return CSM_FALSE;
++    CSM_U32 N = VexL ? 8u : 4u;
++    for (CSM_U32 I = 0u; I < N; I++) R.F32[I] = CsmHalfToFloat(S.U16[I]);
++    VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++    return CSM_TRUE;
++  }
++
++  // VTESTPS (0E) / VTESTPD (0F) / VPTEST (17)
++  if (Op == 0x0Eu || Op == 0x0Fu || Op == 0x17u) {
++    CSM_YMM A = VexGetYmm(Cpu, Mrm.Reg), B;
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++    CSM_BOOL ZeroAnd = CSM_TRUE, ZeroAndNot = CSM_TRUE;
++    if (Op == 0x17u) {
++      for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) {
++        if ((A.U64[I] & B.U64[I]) != 0ULL) ZeroAnd = CSM_FALSE;
++        if (((~A.U64[I]) & B.U64[I]) != 0ULL) ZeroAndNot = CSM_FALSE;
++      }
++    } else if (Op == 0x0Eu) {
++      for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++) {
++        if (((A.U32[I] & B.U32[I]) & 0x80000000u) != 0u) ZeroAnd = CSM_FALSE;
++        if ((((~A.U32[I]) & B.U32[I]) & 0x80000000u) != 0u) ZeroAndNot = CSM_FALSE;
++      }
++    } else {
++      for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) {
++        if (((A.U64[I] & B.U64[I]) & 0x8000000000000000ULL) != 0ULL) ZeroAnd = CSM_FALSE;
++        if ((((~A.U64[I]) & B.U64[I]) & 0x8000000000000000ULL) != 0ULL) ZeroAndNot = CSM_FALSE;
++      }
++    }
++    Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_ZF | X86_FLAG_OF | X86_FLAG_SF | X86_FLAG_AF | X86_FLAG_PF);
++    if (ZeroAnd)    Cpu->Rflags |= X86_FLAG_ZF;
++    if (ZeroAndNot) Cpu->Rflags |= X86_FLAG_CF;
++    return CSM_TRUE;
++  }
++
++  // Broadcasts: VBROADCASTSS(18), VBROADCASTSD(19), VBROADCASTF128(1A),
++  // VPBROADCASTD(58), VPBROADCASTQ(59), VBROADCASTI128(5A), VPBROADCASTB(78), VPBROADCASTW(79)
++  if (Op == 0x18u || Op == 0x19u || Op == 0x1Au ||
++      Op == 0x58u || Op == 0x59u || Op == 0x5Au || Op == 0x78u || Op == 0x79u) {
++    CSM_YMM S, R;
++    CsmZeroMem(&R, sizeof(R));
++    if (Op == 0x1Au || Op == 0x5Au) {
++      if (!VexL || !Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, 16u, &S)) return CSM_FALSE;
++      R.Xmm[0] = S.Xmm[0]; R.Xmm[1] = S.Xmm[0];
++      VexSetYmm(Cpu, Mrm.Reg, &R, CSM_TRUE);
++      return CSM_TRUE;
++    }
++    if (Op == 0x19u && !VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++    CSM_U32 ElemSz = (Op == 0x78u) ? 1u : (Op == 0x79u) ? 2u :
++                     (Op == 0x18u || Op == 0x58u) ? 4u : 8u;
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, ElemSz, &S)) return CSM_FALSE;
++    if (ElemSz == 1u) {
++      for (CSM_U32 I = 0u; I < VecSz; I++) R.U8[I] = S.U8[0];
++    } else if (ElemSz == 2u) {
++      for (CSM_U32 I = 0u; I < VecSz / 2u; I++) R.U16[I] = S.U16[0];
++    } else if (ElemSz == 4u) {
++      for (CSM_U32 I = 0u; I < VecSz / 4u; I++) R.U32[I] = S.U32[0];
++    } else {
++      for (CSM_U32 I = 0u; I < VecSz / 8u; I++) R.U64[I] = S.U64[0];
++    }
++    VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++    return CSM_TRUE;
++  }
++
++  // VPERMPS (16) / VPERMD (36) — 256-bit cross-lane 8x32 permute!
++  if (Op == 0x16u || Op == 0x36u) {
++    if (!VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++    CSM_YMM Idx = VexGetYmm(Cpu, Vvvv), Src, R;
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, 32u, &Src)) return CSM_FALSE;
++    for (CSM_U32 I = 0u; I < 8u; I++) R.U32[I] = Src.U32[Idx.U32[I] & 7u];
++    VexSetYmm(Cpu, Mrm.Reg, &R, CSM_TRUE);
++    return CSM_TRUE;
++  }
++
++  // VPMOVSX* (20..25) & VPMOVZX* (30..35)
++  if ((Op >= 0x20u && Op <= 0x25u) || (Op >= 0x30u && Op <= 0x35u)) {
++    CSM_BOOL ZeroExt = (Op >= 0x30u);
++    CSM_U8 Sub = Op & 0x0Fu;
++    CSM_U32 MemBytes = (Sub == 0u || Sub == 3u || Sub == 5u) ? 8u :
++                       (Sub == 1u || Sub == 4u) ? 4u : 2u;
++    if (VexL) MemBytes *= 2u;
++    CSM_YMM S, R;
++    CsmZeroMem(&R, sizeof(R));
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, MemBytes, &S)) return CSM_FALSE;
++    CSM_U32 Mult = VexL ? 2u : 1u;
++    switch (Sub) {
++      case 0: for (CSM_U32 I = 0u; I < 8u * Mult; I++) R.U16[I] = ZeroExt ? (CSM_U16)S.U8[I] : (CSM_U16)(CSM_S16)S.S8[I]; break;
++      case 1: for (CSM_U32 I = 0u; I < 4u * Mult; I++) R.U32[I] = ZeroExt ? (CSM_U32)S.U8[I] : (CSM_U32)(CSM_S32)S.S8[I]; break;
++      case 2: for (CSM_U32 I = 0u; I < 2u * Mult; I++) R.U64[I] = ZeroExt ? (CSM_U64)S.U8[I] : (CSM_U64)(CSM_S64)S.S8[I]; break;
++      case 3: for (CSM_U32 I = 0u; I < 4u * Mult; I++) R.U32[I] = ZeroExt ? (CSM_U32)S.U16[I] : (CSM_U32)(CSM_S32)S.S16[I]; break;
++      case 4: for (CSM_U32 I = 0u; I < 2u * Mult; I++) R.U64[I] = ZeroExt ? (CSM_U64)S.U16[I] : (CSM_U64)(CSM_S64)S.S16[I]; break;
++      case 5: for (CSM_U32 I = 0u; I < 2u * Mult; I++) R.U64[I] = ZeroExt ? (CSM_U64)S.U32[I] : (CSM_U64)(CSM_S64)S.S32[I]; break;
++    }
++    VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++    return CSM_TRUE;
++  }
++
++  // VMOVNTDQA (2A)
++  if (Op == 0x2Au) {
++    if (!Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++    CSM_U64 Ea = SseResolveEa(&Mrm, NextRip, AddrSize);
++    if ((Ea & (VecSz - 1u)) != 0ULL) { CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0); return CSM_FALSE; }
++    CSM_YMM V;
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &V)) return CSM_FALSE;
++    VexSetYmm(Cpu, Mrm.Reg, &V, VexL);
++    return CSM_TRUE;
++  }
++
++  // Masked Loads & Stores: VMASKMOVPS(2C/2E), VMASKMOVPD(2D/2F), VPMASKMOVD/Q(8C/8E)
++  if (Op == 0x2Cu || Op == 0x2Du || Op == 0x2Eu || Op == 0x2Fu || Op == 0x8Cu || Op == 0x8Eu) {
++    if (!Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++    CSM_BOOL IsStore = (Op == 0x2Eu || Op == 0x2Fu || Op == 0x8Eu);
++    CSM_BOOL Is64El  = (Op == 0x2Du || Op == 0x2Fu || ((Op == 0x8Cu || Op == 0x8Eu) && VexW));
++    CSM_U64  Ea      = SseResolveEa(&Mrm, NextRip, AddrSize);
++    CSM_U64  AMask   = (AddrSize == 8u) ? ~0ULL : 0xFFFFFFFFULL;
++    CSM_YMM  Msk     = VexGetYmm(Cpu, Vvvv);
++    CSM_U32  Count   = Is64El ? (VexL ? 4u : 2u) : (VexL ? 8u : 4u);
++    CSM_U32  ElSz    = Is64El ? 8u : 4u;
++    if (IsStore) {
++      CSM_YMM Data = VexGetYmm(Cpu, Mrm.Reg);
++      for (CSM_U32 I = 0u; I < Count; I++) {
++        CSM_BOOL Act = Is64El ? ((Msk.U64[I] >> 63) != 0ULL) : ((Msk.U32[I] >> 31) != 0u);
++        if (!Act) continue;
++        CSM_U8 Buf[8];
++        if (Is64El) CsmWriteLe64(Buf, Data.U64[I]); else CsmWriteLe32(Buf, Data.U32[I]);
++        if (!CsmMemWrite(M, Mrm.Seg, (Ea + I * ElSz) & AMask, ElSz, Buf)) return CSM_FALSE;
++      }
++      return CSM_TRUE;
++    } else {
++      CSM_YMM Out;
++      CsmZeroMem(&Out, sizeof(Out));
++      for (CSM_U32 I = 0u; I < Count; I++) {
++        CSM_BOOL Act = Is64El ? ((Msk.U64[I] >> 63) != 0ULL) : ((Msk.U32[I] >> 31) != 0u);
++        if (!Act) continue;
++        CSM_U8 Buf[8];
++        if (!CsmMemRead(M, Mrm.Seg, (Ea + I * ElSz) & AMask, ElSz, Buf)) return CSM_FALSE;
++        if (Is64El) Out.U64[I] = CsmReadLe64(Buf); else Out.U32[I] = CsmReadLe32(Buf);
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &Out, VexL);
++      return CSM_TRUE;
++    }
++  }
++
++  // AVX2 Per-Lane Variable Shifts: VPSRLVD/Q(45), VPSRAVD(46), VPSLLVD/Q(47)
++  if (Op == 0x45u || Op == 0x46u || Op == 0x47u) {
++    CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++    CsmZeroMem(&R, sizeof(R));
++    if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++    if (VexW && Op != 0x46u) {
++      CSM_U32 N = VexL ? 4u : 2u;
++      for (CSM_U32 I = 0u; I < N; I++) {
++        CSM_U64 C = B.U64[I];
++        if (C >= 64ULL) R.U64[I] = 0ULL;
++        else if (Op == 0x45u) R.U64[I] = A.U64[I] >> C;
++        else                  R.U64[I] = A.U64[I] << C;
++      }
++    } else {
++      CSM_U32 N = VexL ? 8u : 4u;
++      for (CSM_U32 I = 0u; I < N; I++) {
++        CSM_U32 C = B.U32[I];
++        if (Op == 0x46u)      R.S32[I] = ArithShiftRight32(A.S32[I], (C >= 32u) ? 32u : C);
++        else if (C >= 32u)    R.U32[I] = 0u;
++        else if (Op == 0x45u) R.U32[I] = A.U32[I] >> C;
++        else                  R.U32[I] = A.U32[I] << C;
++      }
++    }
++    VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++    return CSM_TRUE;
++  }
++
++  // VEX-encoded AES-NI (DB..DF, L=0 only!)
++  if (Op >= 0xDBu && Op <= 0xDFu) {
++    if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++    CSM_XMM A = Cpu->Xmm[Vvvv], B, R;
++    if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++    switch (Op) {
++      case 0xDB: R = AesInvMixColumns(B);        break;
++      case 0xDC: R = CsmAesEnc(A, B, CSM_FALSE); break;
++      case 0xDD: R = CsmAesEnc(A, B, CSM_TRUE);  break;
++      case 0xDE: R = CsmAesDec(A, B, CSM_FALSE); break;
++      default:   R = CsmAesDec(A, B, CSM_TRUE);  break;
++    }
++    VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++    return CSM_TRUE;
++  }
++
++  // General in-lane 128/256-bit SSSE3/SSE4.1/SSE4.2/AVX2 binary ops
++  if (Op == 0x41u && VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++  CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++  CsmZeroMem(&R, sizeof(R));
++  if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++  for (CSM_U32 L = 0u; L < Lanes; L++) {
++    if (!VexExec0F38Lane(Op, A.Xmm[L], B.Xmm[L], &R.Xmm[L])) {
++      CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++      return CSM_FALSE;
++    }
++  }
++  VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++  return CSM_TRUE;
++}
++
++// ---------------------------------------------------------------------------
++// VEX Map 3 (0F 3A xx) SIMD Executor
++// ---------------------------------------------------------------------------
++
++static CSM_BOOL VexExec0F3A(CSM_MACHINE *M, CSM_U8 Pp, CSM_U8 Op, CSM_U8 Vvvv,
++                            CSM_BOOL VexW, CSM_BOOL VexL, CSM_U8 VexRex,
++                            CSM_U64 *CurRip, X86_SEG_ID SegOvr, CSM_U32 AddrSize) {
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  if (Pp != 1u) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  SSE_MODRM Mrm;
++  if (!SseDecodeModRm(M, CurRip, AddrSize, VexRex, SegOvr, &Mrm)) return CSM_FALSE;
++  CSM_U8 Imm;
++  if (!SseFetch8(M, CurRip, &Imm)) return CSM_FALSE;
++  CSM_U64 NextRip = *CurRip;
++  CSM_U32 Lanes   = VexL ? 2u : 1u;
++  CSM_U32 VecSz   = VexL ? 32u : 16u;
++  CSM_U32 MxRc    = (Cpu->Mxcsr >> 13) & 3u;
++  CSM_BOOL Is64   = (Cpu->ModeFlags & CSM_MODE_CS64) != 0;
++
++  switch (Op) {
++    case 0x00:    // VPERMQ (W=1, L=1)
++    case 0x01: {  // VPERMPD (W=1, L=1)
++      if (!VexL || !VexW) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM S, R;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, 32u, &S)) return CSM_FALSE;
++      for (CSM_U32 I = 0u; I < 4u; I++) R.U64[I] = S.U64[(Imm >> (2u * I)) & 3u];
++      VexSetYmm(Cpu, Mrm.Reg, &R, CSM_TRUE);
++      return CSM_TRUE;
++    }
++
++    case 0x02: {  // VPBLENDD (128/256)
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      CSM_U32 N = VexL ? 8u : 4u;
++      for (CSM_U32 I = 0u; I < N; I++) if (Imm & (1u << I)) A.U32[I] = B.U32[I];
++      VexSetYmm(Cpu, Mrm.Reg, &A, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x04: {  // VPERMILPS imm8 (in-lane 128/256)
++      CSM_YMM S, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        for (CSM_U32 I = 0u; I < 4u; I++) R.Xmm[L].U32[I] = S.Xmm[L].U32[(Imm >> (2u * I)) & 3u];
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x05: {  // VPERMILPD imm8 (in-lane 128/256)
++      CSM_YMM S, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        R.Xmm[L].U64[0] = S.Xmm[L].U64[(Imm >> (2u * L + 0u)) & 1u];
++        R.Xmm[L].U64[1] = S.Xmm[L].U64[(Imm >> (2u * L + 1u)) & 1u];
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x06:    // VPERM2F128
++    case 0x46: {  // VPERM2I128
++      if (!VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, 32u, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < 2u; L++) {
++        CSM_U8 Ctrl = (L == 0u) ? (Imm & 0x0Fu) : ((Imm >> 4) & 0x0Fu);
++        if (Ctrl & 0x08u) {
++          R.Xmm[L].U64[0] = 0ULL; R.Xmm[L].U64[1] = 0ULL;
++        } else {
++          switch (Ctrl & 3u) {
++            case 0: R.Xmm[L] = A.Xmm[0]; break;
++            case 1: R.Xmm[L] = A.Xmm[1]; break;
++            case 2: R.Xmm[L] = B.Xmm[0]; break;
++            default: R.Xmm[L] = B.Xmm[1]; break;
++          }
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, CSM_TRUE);
++      return CSM_TRUE;
++    }
++
++    case 0x08:    // VROUNDPS
++    case 0x09: {  // VROUNDPD
++      CSM_YMM S, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++      CSM_U32 Rc = (Imm & 4u) ? MxRc : (Imm & 3u);
++      if (Op == 0x08u) {
++        for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++) R.F32[I] = (float)CsmRoundWithRcD((double)S.F32[I], Rc);
++      } else {
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.F64[I] = CsmRoundWithRcD(S.F64[I], Rc);
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x0A:    // VROUNDSS (3-op!)
++    case 0x0B: {  // VROUNDSD (3-op!)
++      CSM_XMM A = Cpu->Xmm[Vvvv], S;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, (Op == 0x0Au) ? 4u : 8u, &S)) return CSM_FALSE;
++      CSM_U32 Rc = (Imm & 4u) ? MxRc : (Imm & 3u);
++      if (Op == 0x0Au) A.F32[0] = (float)CsmRoundWithRcD((double)S.F32[0], Rc);
++      else             A.F64[0] = CsmRoundWithRcD(S.F64[0], Rc);
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, A);
++      return CSM_TRUE;
++    }
++
++    case 0x0C: {  // VBLENDPS
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++) if (Imm & (1u << I)) A.U32[I] = B.U32[I];
++      VexSetYmm(Cpu, Mrm.Reg, &A, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x0D: {  // VBLENDPD
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) if (Imm & (1u << I)) A.U64[I] = B.U64[I];
++      VexSetYmm(Cpu, Mrm.Reg, &A, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x0E: {  // VPBLENDW
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        for (CSM_U32 I = 0u; I < 8u; I++) if (Imm & (1u << I)) A.Xmm[L].U16[I] = B.Xmm[L].U16[I];
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &A, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x0F: {  // VPALIGNR
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        CSM_U8 Cat[32];
++        CsmCopyMem(Cat, B.Xmm[L].U8, 16);
++        CsmCopyMem(Cat + 16, A.Xmm[L].U8, 16);
++        for (CSM_U32 I = 0u; I < 16u; I++) {
++          CSM_U32 Idx = I + Imm;
++          R.Xmm[L].U8[I] = (Idx < 32u) ? Cat[Idx] : 0u;
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x14: {  // VPEXTRB
++      CSM_U64 Val = Cpu->Xmm[Mrm.Reg].U8[Imm & 15u];
++      if (!Mrm.IsMem) { Cpu->Regs[Mrm.Rm] = Val; return CSM_TRUE; }
++      return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, 1u, Val);
++    }
++    case 0x15: {  // VPEXTRW
++      CSM_U64 Val = Cpu->Xmm[Mrm.Reg].U16[Imm & 7u];
++      if (!Mrm.IsMem) { Cpu->Regs[Mrm.Rm] = Val; return CSM_TRUE; }
++      return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, 2u, Val);
++    }
++    case 0x16: {  // VPEXTRD / VPEXTRQ
++      if (Is64 && VexW) return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, 8u, Cpu->Xmm[Mrm.Reg].U64[Imm & 1u]);
++      return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, 4u, Cpu->Xmm[Mrm.Reg].U32[Imm & 3u]);
++    }
++    case 0x17:  // VEXTRACTPS
++      return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, 4u, Cpu->Xmm[Mrm.Reg].U32[Imm & 3u]);
++
++    case 0x18:    // VINSERTF128
++    case 0x38: {  // VINSERTI128
++      if (!VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv);
++      CSM_XMM B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++      A.Xmm[Imm & 1u] = B;
++      VexSetYmm(Cpu, Mrm.Reg, &A, CSM_TRUE);
++      return CSM_TRUE;
++    }
++
++    case 0x19:    // VEXTRACTF128
++    case 0x39: {  // VEXTRACTI128
++      if (!VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Reg);
++      CSM_XMM Out = S.Xmm[Imm & 1u];
++      if (!Mrm.IsMem) { VexSetXmmZeroHi(Cpu, Mrm.Rm, Out); return CSM_TRUE; }
++      return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &Out);
++    }
++
++    case 0x1D: {  // VCVTPS2PH (F16C: xmm/m64 or m128, xmm/ymm, imm8)
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Reg), Out;
++      CsmZeroMem(&Out, sizeof(Out));
++      CSM_U32 Rc = (Imm & 4u) ? MxRc : (Imm & 3u);
++      CSM_U32 N  = VexL ? 8u : 4u;
++      for (CSM_U32 I = 0u; I < N; I++) Out.U16[I] = CsmFloatToHalf(S.F32[I], Rc);
++      if (!Mrm.IsMem) { VexSetXmmZeroHi(Cpu, Mrm.Rm, Out.Xmm[0]); return CSM_TRUE; }
++      return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, VexL ? 16u : 8u, &Out.Xmm[0]);
++    }
++
++    case 0x20: {  // VPINSRB
++      CSM_U64 Val;
++      if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, Mrm.IsMem ? 1u : 4u, &Val)) return CSM_FALSE;
++      CSM_XMM A = Cpu->Xmm[Vvvv];
++      A.U8[Imm & 15u] = (CSM_U8)Val;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, A);
++      return CSM_TRUE;
++    }
++
++    case 0x21: {  // VINSERTPS
++      CSM_XMM A = Cpu->Xmm[Vvvv], S;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, Mrm.IsMem ? 4u : 16u, &S)) return CSM_FALSE;
++      CSM_U32 Val = Mrm.IsMem ? S.U32[0] : S.U32[(Imm >> 6) & 3u];
++      A.U32[(Imm >> 4) & 3u] = Val;
++      for (int I = 0; I < 4; I++) if (Imm & (1u << I)) A.U32[I] = 0u;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, A);
++      return CSM_TRUE;
++    }
++
++    case 0x22: {  // VPINSRD / VPINSRQ
++      CSM_U64 Val;
++      CSM_XMM A = Cpu->Xmm[Vvvv];
++      if (Is64 && VexW) {
++        if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, 8u, &Val)) return CSM_FALSE;
++        A.U64[Imm & 1u] = Val;
++      } else {
++        if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, 4u, &Val)) return CSM_FALSE;
++        A.U32[Imm & 3u] = (CSM_U32)Val;
++      }
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, A);
++      return CSM_TRUE;
++    }
++
++    case 0x40: {  // VDPPS (128/256 in-lane)
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        float Sum = 0.0f;
++        for (int I = 0; I < 4; I++) if (Imm & (1u << (4 + I))) Sum += A.Xmm[L].F32[I] * B.Xmm[L].F32[I];
++        for (int I = 0; I < 4; I++) R.Xmm[L].F32[I] = (Imm & (1u << I)) ? Sum : 0.0f;
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x41: {  // VDPPD (128 only)
++      if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM A = Cpu->Xmm[Vvvv], B, R;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++      double Sum = 0.0;
++      for (int I = 0; I < 2; I++) if (Imm & (1u << (4 + I))) Sum += A.F64[I] * B.F64[I];
++      for (int I = 0; I < 2; I++) R.F64[I] = (Imm & (1u << I)) ? Sum : 0.0;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      return CSM_TRUE;
++    }
++
++    case 0x42: {  // VMPSADBW (128/256 in-lane)
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        CSM_U32 SrcOff = ((L == 0u ? Imm : (Imm >> 3)) & 3u) * 4u;
++        CSM_U32 DstOff = (((L == 0u ? (Imm >> 2) : (Imm >> 5)) & 1u)) * 4u;
++        for (CSM_U32 I = 0u; I < 8u; I++) {
++          CSM_U16 Sum = 0u;
++          for (CSM_U32 J = 0u; J < 4u; J++) {
++            CSM_S32 D = (CSM_S32)A.Xmm[L].U8[DstOff + I + J] - (CSM_S32)B.Xmm[L].U8[SrcOff + J];
++            Sum = (CSM_U16)(Sum + (D < 0 ? -D : D));
++          }
++          R.Xmm[L].U16[I] = Sum;
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x44: {  // VPCLMULQDQ (L=0)
++      if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM A = Cpu->Xmm[Vvvv], B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, CsmPclmulqdq(A, B, Imm));
++      return CSM_TRUE;
++    }
++
++    case 0x4A:    // VBLENDVPS
++    case 0x4B:    // VBLENDVPD
++    case 0x4C: {  // VPBLENDVB (mask register = imm8[7:4]!)
++      CSM_U8 MaskIdx = (CSM_U8)((Imm >> 4) & (Is64 ? 15u : 7u));
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, Msk = VexGetYmm(Cpu, MaskIdx);
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      if (Op == 0x4Au) {
++        for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++) if (Msk.U32[I] & 0x80000000u) A.U32[I] = B.U32[I];
++      } else if (Op == 0x4Bu) {
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) if (Msk.U64[I] & 0x8000000000000000ULL) A.U64[I] = B.U64[I];
++      } else {
++        for (CSM_U32 I = 0u; I < VecSz; I++) if (Msk.U8[I] & 0x80u) A.U8[I] = B.U8[I];
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &A, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x60: case 0x61: case 0x62: case 0x63: {  // VPCMPESTRM/I, VPCMPISTRM/I (L=0)
++      if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      // Reuse exact legacy SSE4.2 logic on Cpu->Xmm[Mrm.Reg] & B, then zero YmmHi[0] for *M variants!
++      CSM_U64 SavedRip = *CurRip;
++      *CurRip = SavedRip;  // Already decoded; compute inline cleanly:
++      CSM_XMM A = Cpu->Xmm[Mrm.Reg], B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++      CSM_BOOL IsWord   = (Imm & 1u) != 0;
++      CSM_BOOL IsSigned = (Imm & 2u) != 0;
++      CSM_U32  AggMode  = (Imm >> 2) & 3u;
++      CSM_U32  Polarity = (Imm >> 4) & 3u;
++      CSM_BOOL OutSel   = (Imm & 0x40u) != 0;
++      CSM_U32  N        = IsWord ? 8u : 16u;
++      CSM_U32  FullMask = (1u << N) - 1u;
++      CSM_S32 Ea[16], Eb[16];
++      for (CSM_U32 I = 0u; I < N; I++) {
++        Ea[I] = IsWord ? (IsSigned ? (CSM_S32)A.S16[I] : (CSM_S32)A.U16[I])
++                       : (IsSigned ? (CSM_S32)A.S8[I]  : (CSM_S32)A.U8[I]);
++        Eb[I] = IsWord ? (IsSigned ? (CSM_S32)B.S16[I] : (CSM_S32)B.U16[I])
++                       : (IsSigned ? (CSM_S32)B.S8[I]  : (CSM_S32)B.U8[I]);
++      }
++      CSM_U32 LenA = N, LenB = N;
++      if (Op == 0x60u || Op == 0x61u) {
++        CSM_S64 RawA = (Is64 && VexW) ? (CSM_S64)Cpu->Regs[X86_RAX] : (CSM_S64)(CSM_S32)Cpu->Regs[X86_RAX];
++        CSM_S64 RawB = (Is64 && VexW) ? (CSM_S64)Cpu->Regs[X86_RDX] : (CSM_S64)(CSM_S32)Cpu->Regs[X86_RDX];
++        CSM_U64 AbsA = (RawA < 0) ? (CSM_U64)(-RawA) : (CSM_U64)RawA;
++        CSM_U64 AbsB = (RawB < 0) ? (CSM_U64)(-RawB) : (CSM_U64)RawB;
++        LenA = (AbsA > N) ? N : (CSM_U32)AbsA;
++        LenB = (AbsB > N) ? N : (CSM_U32)AbsB;
++      } else {
++        for (CSM_U32 I = 0u; I < N; I++) { if (Ea[I] == 0) { LenA = I; break; } }
++        for (CSM_U32 I = 0u; I < N; I++) { if (Eb[I] == 0) { LenB = I; break; } }
++      }
++      CSM_U32 IntRes1 = 0u;
++      if (AggMode == 0u) {
++        for (CSM_U32 J = 0u; J < LenB; J++)
++          for (CSM_U32 I = 0u; I < LenA; I++)
++            if (Ea[I] == Eb[J]) { IntRes1 |= (1u << J); break; }
++      } else if (AggMode == 1u) {
++        for (CSM_U32 J = 0u; J < LenB; J++)
++          for (CSM_U32 I = 0u; I + 1u < LenA; I += 2u)
++            if (Eb[J] >= Ea[I] && Eb[J] <= Ea[I + 1u]) { IntRes1 |= (1u << J); break; }
++      } else if (AggMode == 2u) {
++        for (CSM_U32 J = 0u; J < N; J++) {
++          CSM_BOOL Va = (J < LenA), Vb = (J < LenB);
++          if ((!Va && !Vb) || (Va && Vb && Ea[J] == Eb[J])) IntRes1 |= (1u << J);
++        }
++      } else {
++        for (CSM_U32 J = 0u; J < N; J++) {
++          CSM_BOOL Match = CSM_TRUE;
++          for (CSM_U32 K = 0u; K < N - J; K++) {
++            if (K >= LenA) break;
++            if (J + K >= LenB || Ea[K] != Eb[J + K]) { Match = CSM_FALSE; break; }
++          }
++          if (Match) IntRes1 |= (1u << J);
++        }
++      }
++      CSM_U32 IntRes2 = IntRes1;
++      if (Polarity == 1u) IntRes2 = (~IntRes1) & FullMask;
++      else if (Polarity == 3u) {
++        CSM_U32 ValidBMask = (LenB >= N) ? FullMask : ((1u << LenB) - 1u);
++        IntRes2 = (IntRes1 ^ ValidBMask) & FullMask;
++      }
++      if (Op == 0x61u || Op == 0x63u) {
++        CSM_U32 Idx = N;
++        if (IntRes2 != 0u) {
++          if (!OutSel) { for (CSM_U32 I = 0u; I < N; I++) if (IntRes2 & (1u << I)) { Idx = I; break; } }
++          else         { for (CSM_S32 I = (CSM_S32)N - 1; I >= 0; I--) if (IntRes2 & (1u << I)) { Idx = (CSM_U32)I; break; } }
++        }
++        Cpu->Regs[X86_RCX] = (CSM_U64)Idx;
++      } else {
++        CSM_XMM R;
++        R.U64[0] = R.U64[1] = 0ULL;
++        if (!OutSel) R.U64[0] = (CSM_U64)IntRes2;
++        else if (IsWord) { for (CSM_U32 I = 0u; I < 8u; I++) R.U16[I] = (IntRes2 & (1u << I)) ? 0xFFFFu : 0u; }
++        else             { for (CSM_U32 I = 0u; I < 16u; I++) R.U8[I] = (IntRes2 & (1u << I)) ? 0xFFu : 0u; }
++        VexSetXmmZeroHi(Cpu, 0u, R);
++      }
++      Cpu->Rflags &= ~(X86_FLAG_CF | X86_FLAG_ZF | X86_FLAG_SF | X86_FLAG_OF | X86_FLAG_PF | X86_FLAG_AF);
++      if (IntRes2 != 0u)      Cpu->Rflags |= X86_FLAG_CF;
++      if (LenB < N)           Cpu->Rflags |= X86_FLAG_ZF;
++      if (LenA < N)           Cpu->Rflags |= X86_FLAG_SF;
++      if ((IntRes2 & 1u) != 0) Cpu->Rflags |= X86_FLAG_OF;
++      return CSM_TRUE;
++    }
++
++    case 0xDF: {  // VAESKEYGENASSIST (L=0)
++      if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16u, &B)) return CSM_FALSE;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, CsmAesKeygenAssist(B, Imm));
++      return CSM_TRUE;
++    }
++
++    default:
++      CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++      return CSM_FALSE;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Public API: CsmExecVex (Complete 0xC4 / 0xC5 VEX Decoder & Dispatcher)
++// ---------------------------------------------------------------------------
++
++CSM_BOOL CsmExecVex(CSM_MACHINE *M, CSM_U8 VexLead, CSM_U64 StartRip, CSM_U64 *CurRip,
++                    X86_SEG_ID SegOvr, CSM_U32 AddrSize, CSM_BOOL Has66,
++                    CSM_U8 Rep, CSM_BOOL Lock, CSM_BOOL HasRex) {
++  (void)StartRip;
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  CSM_BOOL Is64 = (Cpu->ModeFlags & CSM_MODE_CS64) != 0;
++  CSM_BOOL IsPe = (Cpu->ModeFlags & CSM_MODE_PE) != 0;
++
++  // VEX is invalid in Real/V8086 mode or combined with 66/F2/F3/LOCK/REX
++  if (!IsPe || (Cpu->ModeFlags & CSM_MODE_VM) != 0u || Has66 || Rep != 0u || Lock || HasRex) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  CSM_U8 VexMap, VexVvvv, VexPp, VexRex;
++  CSM_BOOL VexW, VexL;
++
++  if (VexLead == 0xC5u) {
++    CSM_U8 B1;
++    if (!SseFetch8(M, CurRip, &B1)) return CSM_FALSE;
++    CSM_U8 R = Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
++    VexMap  = 1u;
++    VexW    = CSM_FALSE;
++    VexVvvv = (CSM_U8)(((~B1) >> 3) & (Is64 ? 15u : 7u));
++    VexL    = ((B1 >> 2) & 1u) != 0u;
++    VexPp   = B1 & 3u;
++    VexRex  = (CSM_U8)(R << 2);
++  } else {
++    CSM_U8 B1, B2;
++    if (!SseFetch8(M, CurRip, &B1)) return CSM_FALSE;
++    if (!SseFetch8(M, CurRip, &B2)) return CSM_FALSE;
++    CSM_U8 R = Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
++    CSM_U8 X = Is64 ? (CSM_U8)(((~B1) >> 6) & 1u) : 0u;
++    CSM_U8 B = Is64 ? (CSM_U8)(((~B1) >> 5) & 1u) : 0u;
++    VexMap  = B1 & 0x1Fu;
++    VexW    = ((B2 >> 7) & 1u) != 0u;
++    VexVvvv = (CSM_U8)(((~B2) >> 3) & (Is64 ? 15u : 7u));
++    VexL    = ((B2 >> 2) & 1u) != 0u;
++    VexPp   = B2 & 3u;
++    VexRex  = (CSM_U8)((VexW ? 8u : 0u) | (R << 2) | (X << 1) | B);
++  }
++
++  CSM_U8 Op;
++  if (!SseFetch8(M, CurRip, &Op)) return CSM_FALSE;
++
++  // Dispatch BMI1 / BMI2 GPR instructions BEFORE AVX XCR0/CR0.TS check!
++  if ((VexMap == 2u && ((VexPp == 0u && (Op == 0xF2u || Op == 0xF3u || Op == 0xF5u || Op == 0xF7u)) ||
++                        (VexPp != 0u && Op == 0xF7u) ||
++                        (VexPp == 3u && Op == 0xF6u) ||
++                        ((VexPp == 2u || VexPp == 3u) && Op == 0xF5u))) ||
++      (VexMap == 3u && VexPp == 3u && Op == 0xF0u)) {
++    return VexExecBmi(M, VexMap, VexPp, Op, VexVvvv, VexW, VexL, VexRex, CurRip, SegOvr, AddrSize);
++  }
++
++  // All SIMD VEX instructions require OSXSAVE + XCR0[SSE|AVX] + !CR0.EM + !CR0.TS!
++  if ((Cpu->Cr4 & X86_CR4_OSXSAVE) == 0ULL || (Cpu->Xcr0 & 0x6ULL) != 0x6ULL ||
++      (Cpu->Cr0 & X86_CR0_EM) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++  if ((Cpu->Cr0 & X86_CR0_TS) != 0ULL) {
++    CsmRaiseException(M, X86_EXC_NM, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  if (VexMap == 2u) {
++    return VexExec0F38(M, VexPp, Op, VexVvvv, VexW, VexL, VexRex, CurRip, SegOvr, AddrSize);
++  }
++  if (VexMap == 3u) {
++    return VexExec0F3A(M, VexPp, Op, VexVvvv, VexW, VexL, VexRex, CurRip, SegOvr, AddrSize);
++  }
++  if (VexMap != 1u) {
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  // Map 1 (0F xx)
++  // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77) — no ModRM!
++  if (Op == 0x77u && VexPp == 0u) {
++    CSM_U32 N = Is64 ? 16u : 8u;
++    for (CSM_U32 I = 0u; I < N; I++) {
++      Cpu->YmmHi[I].U64[0] = 0ULL;
++      Cpu->YmmHi[I].U64[1] = 0ULL;
++      if (VexL) {
++        Cpu->Xmm[I].U64[0] = 0ULL;
++        Cpu->Xmm[I].U64[1] = 0ULL;
++      }
++    }
++    return CSM_TRUE;
++  }
++
++  SSE_MODRM Mrm;
++  if (!SseDecodeModRm(M, CurRip, AddrSize, VexRex, SegOvr, &Mrm)) return CSM_FALSE;
++
++  CSM_U32 Lanes = VexL ? 2u : 1u;
++  CSM_U32 VecSz = VexL ? 32u : 16u;
++  CSM_U32 MxRc  = (Cpu->Mxcsr >> 13) & 3u;
++  CSM_U8  Vvvv  = VexVvvv;
++
++  // VLDMXCSR / VSTMXCSR (VEX.LZ.0F AE /2 and /3)
++  if (Op == 0xAEu && VexPp == 0u && !VexL && Mrm.IsMem) {
++    CSM_U64 Ea = SseResolveEa(&Mrm, *CurRip, AddrSize);
++    if (Mrm.RawReg == 2u) {
++      CSM_U8 Buf[4];
++      if (!CsmMemRead(M, Mrm.Seg, Ea, 4u, Buf)) return CSM_FALSE;
++      CSM_U32 Val = CsmReadLe32(Buf);
++      if ((Val & ~0xFFFFu) != 0u) { CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0); return CSM_FALSE; }
++      Cpu->Mxcsr = Val;
++      return CSM_TRUE;
++    }
++    if (Mrm.RawReg == 3u) {
++      CSM_U8 Buf[4];
++      CsmWriteLe32(Buf, Cpu->Mxcsr);
++      return CsmMemWrite(M, Mrm.Seg, Ea, 4u, Buf);
++    }
++    CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++    return CSM_FALSE;
++  }
++
++  // Map 1 immediate ops (70, 71, 72, 73, C2, C4, C5, C6) — fetch imm8 BEFORE NextRip!
++  if (Op == 0x70u || Op == 0x71u || Op == 0x72u || Op == 0x73u ||
++      Op == 0xC2u || Op == 0xC4u || Op == 0xC5u || Op == 0xC6u) {
++    CSM_U8 Imm;
++    if (!SseFetch8(M, CurRip, &Imm)) return CSM_FALSE;
++    CSM_U64 NextRip = *CurRip;
++
++    switch (Op) {
++      case 0x70: {  // VPSHUFD (66), VPSHUFHW (F3), VPSHUFLW (F2)
++        if (VexPp == 0u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        CSM_YMM S, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        for (CSM_U32 L = 0u; L < Lanes; L++) {
++          R.Xmm[L] = S.Xmm[L];
++          if (VexPp == 1u) {
++            for (int I = 0; I < 4; I++) R.Xmm[L].U32[I] = S.Xmm[L].U32[(Imm >> (2*I)) & 3u];
++          } else if (VexPp == 2u) {
++            for (int I = 0; I < 4; I++) R.Xmm[L].U16[4+I] = S.Xmm[L].U16[4 + ((Imm >> (2*I)) & 3u)];
++          } else {
++            for (int I = 0; I < 4; I++) R.Xmm[L].U16[I] = S.Xmm[L].U16[(Imm >> (2*I)) & 3u];
++          }
++        }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++        return CSM_TRUE;
++      }
++
++      case 0x71: case 0x72: case 0x73: {  // Immediate shifts -> Dest = Vvvv, Src = Rm!
++        if (VexPp != 1u || Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        CSM_YMM S = VexGetYmm(Cpu, Mrm.Rm), R;
++        CsmZeroMem(&R, sizeof(R));
++        CSM_U8 Sub = Mrm.RawReg;
++        for (CSM_U32 L = 0u; L < Lanes; L++) {
++          CSM_XMM V = S.Xmm[L];
++          if (Op == 0x71u) {
++            if (Sub == 2u)      { for (int I = 0; I < 8; I++) V.U16[I] = (Imm >= 16u) ? 0u : (CSM_U16)(V.U16[I] >> Imm); }
++            else if (Sub == 4u) { for (int I = 0; I < 8; I++) V.S16[I] = ArithShiftRight16(V.S16[I], Imm); }
++            else if (Sub == 6u) { for (int I = 0; I < 8; I++) V.U16[I] = (Imm >= 16u) ? 0u : (CSM_U16)(V.U16[I] << Imm); }
++            else { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++          } else if (Op == 0x72u) {
++            if (Sub == 2u)      { for (int I = 0; I < 4; I++) V.U32[I] = (Imm >= 32u) ? 0u : (V.U32[I] >> Imm); }
++            else if (Sub == 4u) { for (int I = 0; I < 4; I++) V.S32[I] = ArithShiftRight32(V.S32[I], Imm); }
++            else if (Sub == 6u) { for (int I = 0; I < 4; I++) V.U32[I] = (Imm >= 32u) ? 0u : (V.U32[I] << Imm); }
++            else { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++          } else {
++            if (Sub == 2u)      { for (int I = 0; I < 2; I++) V.U64[I] = (Imm >= 64u) ? 0ULL : (V.U64[I] >> Imm); }
++            else if (Sub == 6u) { for (int I = 0; I < 2; I++) V.U64[I] = (Imm >= 64u) ? 0ULL : (V.U64[I] << Imm); }
++            else if (Sub == 3u) {
++              CSM_XMM T; T.U64[0] = T.U64[1] = 0ULL;
++              if (Imm < 16u) for (CSM_U32 I = 0u; I < 16u - Imm; I++) T.U8[I] = V.U8[I + Imm];
++              V = T;
++            } else if (Sub == 7u) {
++              CSM_XMM T; T.U64[0] = T.U64[1] = 0ULL;
++              if (Imm < 16u) for (CSM_U32 I = Imm; I < 16u; I++) T.U8[I] = V.U8[I - Imm];
++              V = T;
++            } else { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++          }
++          R.Xmm[L] = V;
++        }
++        VexSetYmm(Cpu, Vvvv, &R, VexL);
++        return CSM_TRUE;
++      }
++
++      case 0xC2: {  // VCMPPS(0), VCMPPD(1), VCMPSS(2), VCMPSD(3) — ALL 32 predicates!
++        CSM_BOOL IsScalar = (VexPp == 2u || VexPp == 3u);
++        CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++        CsmZeroMem(&R, sizeof(R));
++        CSM_U32 Sz = (VexPp == 2u) ? 4u : (VexPp == 3u) ? 8u : VecSz;
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, Sz, &B)) return CSM_FALSE;
++        if (IsScalar) {
++          R.Xmm[0] = A.Xmm[0];
++          if (VexPp == 2u) R.U32[0] = VexCmpPredF(A.F32[0], B.F32[0], Imm) ? 0xFFFFFFFFu : 0u;
++          else             R.U64[0] = VexCmpPredD(A.F64[0], B.F64[0], Imm) ? ~0ULL : 0ULL;
++          VexSetXmmZeroHi(Cpu, Mrm.Reg, R.Xmm[0]);
++        } else if (VexPp == 0u) {
++          for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++) R.U32[I] = VexCmpPredF(A.F32[I], B.F32[I], Imm) ? 0xFFFFFFFFu : 0u;
++          VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++        } else {
++          for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.U64[I] = VexCmpPredD(A.F64[I], B.F64[I], Imm) ? ~0ULL : 0ULL;
++          VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++        }
++        return CSM_TRUE;
++      }
++
++      case 0xC4: {  // VPINSRW (66, L=0)
++        if (VexPp != 1u || VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        CSM_U64 Val;
++        if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, Mrm.IsMem ? 2u : 4u, &Val)) return CSM_FALSE;
++        CSM_XMM A = Cpu->Xmm[Vvvv];
++        A.U16[Imm & 7u] = (CSM_U16)Val;
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, A);
++        return CSM_TRUE;
++      }
++
++      case 0xC5: {  // VPEXTRW (66, L=0, reg)
++        if (VexPp != 1u || VexL || Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        Cpu->Regs[Mrm.Reg] = (CSM_U64)Cpu->Xmm[Mrm.Rm].U16[Imm & 7u];
++        return CSM_TRUE;
++      }
++
++      case 0xC6: {  // VSHUFPS(0) / VSHUFPD(1) (128/256 in-lane)
++        if (VexPp > 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++        for (CSM_U32 L = 0u; L < Lanes; L++) {
++          if (VexPp == 1u) {
++            R.Xmm[L].U64[0] = A.Xmm[L].U64[(Imm >> (2u * L + 0u)) & 1u];
++            R.Xmm[L].U64[1] = B.Xmm[L].U64[(Imm >> (2u * L + 1u)) & 1u];
++          } else {
++            R.Xmm[L].U32[0] = A.Xmm[L].U32[Imm & 3u];
++            R.Xmm[L].U32[1] = A.Xmm[L].U32[(Imm >> 2) & 3u];
++            R.Xmm[L].U32[2] = B.Xmm[L].U32[(Imm >> 4) & 3u];
++            R.Xmm[L].U32[3] = B.Xmm[L].U32[(Imm >> 6) & 3u];
++          }
++        }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++        return CSM_TRUE;
++      }
++    }
++  }
++
++  CSM_U64 NextRip = *CurRip;
++
++  switch (Op) {
++    case 0x10: {  // VMOVUPS(0), VMOVUPD(1), VMOVSS(2), VMOVSD(3) [reg <- rm]
++      if (VexPp == 2u || VexPp == 3u) {
++        CSM_XMM S;
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, (VexPp == 2u) ? 4u : 8u, &S)) return CSM_FALSE;
++        CSM_XMM R;
++        if (Mrm.IsMem) {
++          R.U64[0] = (VexPp == 2u) ? (CSM_U64)S.U32[0] : S.U64[0];
++          R.U64[1] = 0ULL;
++        } else {
++          R = Cpu->Xmm[Vvvv];
++          if (VexPp == 2u) R.U32[0] = S.U32[0]; else R.U64[0] = S.U64[0];
++        }
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else {
++        CSM_YMM S;
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        VexSetYmm(Cpu, Mrm.Reg, &S, VexL);
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x11: {  // VMOVUPS/UPD/SS/SD [rm <- reg]
++      if (VexPp == 2u || VexPp == 3u) {
++        if (!Mrm.IsMem) {
++          CSM_XMM R = Cpu->Xmm[Vvvv];
++          if (VexPp == 2u) R.U32[0] = Cpu->Xmm[Mrm.Reg].U32[0];
++          else             R.U64[0] = Cpu->Xmm[Mrm.Reg].U64[0];
++          VexSetXmmZeroHi(Cpu, Mrm.Rm, R);
++          return CSM_TRUE;
++        }
++        return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, (VexPp == 2u) ? 4u : 8u, &Cpu->Xmm[Mrm.Reg]);
++      }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Reg);
++      return VexWriteYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S);
++    }
++
++    case 0x12: {  // VMOVLPS/VMOVHLPS(0), VMOVLPD(1), VMOVSLDUP(2), VMOVDDUP(3)
++      if (VexPp == 3u) {  // VMOVDDUP (128: m64; 256: m256!)
++        CSM_YMM S, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VexL ? 32u : 8u, &S)) return CSM_FALSE;
++        for (CSM_U32 L = 0u; L < Lanes; L++) { R.Xmm[L].U64[0] = S.Xmm[L].U64[0]; R.Xmm[L].U64[1] = S.Xmm[L].U64[0]; }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      } else if (VexPp == 2u) {  // VMOVSLDUP
++        CSM_YMM S, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        for (CSM_U32 L = 0u; L < Lanes; L++) {
++          R.Xmm[L].U32[0] = S.Xmm[L].U32[0]; R.Xmm[L].U32[1] = S.Xmm[L].U32[0];
++          R.Xmm[L].U32[2] = S.Xmm[L].U32[2]; R.Xmm[L].U32[3] = S.Xmm[L].U32[2];
++        }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      } else if (!Mrm.IsMem && VexPp == 0u) {  // VMOVHLPS
++        CSM_XMM R = Cpu->Xmm[Vvvv];
++        R.U64[0] = Cpu->Xmm[Mrm.Rm].U64[1];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else {  // VMOVLPS / VMOVLPD
++        CSM_XMM S, R = Cpu->Xmm[Vvvv];
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &S)) return CSM_FALSE;
++        R.U64[0] = S.U64[0];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x13:  // VMOVLPS / VMOVLPD m64, xmm
++      if (!Mrm.IsMem || VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &Cpu->Xmm[Mrm.Reg]);
++
++    case 0x14:    // VUNPCKLPS(0) / VUNPCKLPD(1)
++    case 0x15: {  // VUNPCKHPS(0) / VUNPCKHPD(1)
++      if (VexPp > 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        if (VexPp == 1u) {
++          CSM_U32 Idx = (Op == 0x14u) ? 0u : 1u;
++          R.Xmm[L].U64[0] = A.Xmm[L].U64[Idx]; R.Xmm[L].U64[1] = B.Xmm[L].U64[Idx];
++        } else {
++          CSM_U32 Base = (Op == 0x14u) ? 0u : 2u;
++          R.Xmm[L].U32[0] = A.Xmm[L].U32[Base];     R.Xmm[L].U32[1] = B.Xmm[L].U32[Base];
++          R.Xmm[L].U32[2] = A.Xmm[L].U32[Base + 1]; R.Xmm[L].U32[3] = B.Xmm[L].U32[Base + 1];
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x16: {  // VMOVHPS/VMOVLHPS(0), VMOVHPD(1), VMOVSHDUP(2)
++      if (VexPp == 2u) {
++        CSM_YMM S, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        for (CSM_U32 L = 0u; L < Lanes; L++) {
++          R.Xmm[L].U32[0] = S.Xmm[L].U32[1]; R.Xmm[L].U32[1] = S.Xmm[L].U32[1];
++          R.Xmm[L].U32[2] = S.Xmm[L].U32[3]; R.Xmm[L].U32[3] = S.Xmm[L].U32[3];
++        }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      } else if (!Mrm.IsMem && VexPp == 0u) {  // VMOVLHPS
++        CSM_XMM R = Cpu->Xmm[Vvvv];
++        R.U64[1] = Cpu->Xmm[Mrm.Rm].U64[0];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else {
++        CSM_XMM S, R = Cpu->Xmm[Vvvv];
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &S)) return CSM_FALSE;
++        R.U64[1] = S.U64[0];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x17: {  // VMOVHPS / VMOVHPD m64, xmm
++      if (!Mrm.IsMem || VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM Tmp; Tmp.U64[0] = Cpu->Xmm[Mrm.Reg].U64[1]; Tmp.U64[1] = 0ULL;
++      return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &Tmp);
++    }
++
++    case 0x28:    // VMOVAPS(0) / VMOVAPD(1) [reg <- rm]
++    case 0x29:    // VMOVAPS(0) / VMOVAPD(1) [rm <- reg]
++    case 0x2B: {  // VMOVNTPS(0) / VMOVNTPD(1) [m <- reg]
++      if (VexPp > 1u || (Op == 0x2Bu && !Mrm.IsMem)) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      if (Mrm.IsMem) {
++        CSM_U64 Ea = SseResolveEa(&Mrm, NextRip, AddrSize);
++        if ((Ea & (VecSz - 1u)) != 0ULL) { CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0); return CSM_FALSE; }
++      }
++      if (Op == 0x28u) {
++        CSM_YMM S;
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        VexSetYmm(Cpu, Mrm.Reg, &S, VexL);
++        return CSM_TRUE;
++      }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Reg);
++      return VexWriteYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S);
++    }
++
++    case 0x2A: {  // VCVTSI2SS(2) / VCVTSI2SD(3) (3-op!)
++      if (VexPp != 2u && VexPp != 3u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_U64 Val;
++      CSM_BOOL Is64Op = Is64 && VexW;
++      if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, Is64Op ? 8u : 4u, &Val)) return CSM_FALSE;
++      CSM_XMM R = Cpu->Xmm[Vvvv];
++      if (VexPp == 2u) R.F32[0] = Is64Op ? (float)(CSM_S64)Val : (float)(CSM_S32)(CSM_U32)Val;
++      else             R.F64[0] = Is64Op ? (double)(CSM_S64)Val : (double)(CSM_S32)(CSM_U32)Val;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      return CSM_TRUE;
++    }
++
++    case 0x2C:    // VCVTTSS2SI(2) / VCVTTSD2SI(3)
++    case 0x2D: {  // VCVTSS2SI(2) / VCVTSD2SI(3)
++      if (VexPp != 2u && VexPp != 3u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM S;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, (VexPp == 2u) ? 4u : 8u, &S)) return CSM_FALSE;
++      double V = (VexPp == 2u) ? (double)S.F32[0] : S.F64[0];
++      CSM_U32 Rc = (Op == 0x2Cu) ? 3u : MxRc;
++      if (Is64 && VexW) Cpu->Regs[Mrm.Reg] = (CSM_U64)CsmDoubleToS64(V, Rc);
++      else              Cpu->Regs[Mrm.Reg] = (CSM_U64)(CSM_U32)CsmDoubleToS32(V, Rc);
++      return CSM_TRUE;
++    }
++
++    case 0x2E:    // VUCOMISS(0) / VUCOMISD(1)
++    case 0x2F: {  // VCOMISS(0) / VCOMISD(1)
++      if (VexPp > 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_XMM S;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, (VexPp == 1u) ? 8u : 4u, &S)) return CSM_FALSE;
++      if (VexPp == 1u) FpuSetCondFlags(Cpu, Cpu->Xmm[Mrm.Reg].F64[0], S.F64[0]);
++      else             FpuSetCondFlags(Cpu, (double)Cpu->Xmm[Mrm.Reg].F32[0], (double)S.F32[0]);
++      return CSM_TRUE;
++    }
++
++    case 0x50: {  // VMOVMSKPS(0) / VMOVMSKPD(1) (128/256!)
++      if (Mrm.IsMem || VexPp > 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Rm);
++      CSM_U32 Mask = 0u;
++      if (VexPp == 1u) {
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++)
++          if (S.U64[I] & 0x8000000000000000ULL) Mask |= (1u << I);
++      } else {
++        for (CSM_U32 I = 0u; I < (VexL ? 8u : 4u); I++)
++          if (S.U32[I] & 0x80000000u) Mask |= (1u << I);
++      }
++      Cpu->Regs[Mrm.Reg] = (CSM_U64)Mask;
++      return CSM_TRUE;
++    }
++
++    case 0x51: case 0x52: case 0x53:
++    case 0x54: case 0x55: case 0x56: case 0x57:
++    case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
++      CSM_BOOL IsScalar = (VexPp == 2u || VexPp == 3u);
++      if (Op >= 0x54u && Op <= 0x57u) {
++        if (VexPp > 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++        CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++        CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) {
++          if (Op == 0x54u)      R.U64[I] = A.U64[I] & B.U64[I];
++          else if (Op == 0x55u) R.U64[I] = (~A.U64[I]) & B.U64[I];
++          else if (Op == 0x56u) R.U64[I] = A.U64[I] | B.U64[I];
++          else                  R.U64[I] = A.U64[I] ^ B.U64[I];
++        }
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++        return CSM_TRUE;
++      }
++      CSM_U32 MemSz = (VexPp == 2u) ? 4u : (VexPp == 3u) ? 8u : VecSz;
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, MemSz, &B)) return CSM_FALSE;
++      if (IsScalar) R.Xmm[0] = A.Xmm[0];
++
++      if (VexPp == 0u || VexPp == 2u) {  // Single
++        CSM_U32 N = IsScalar ? 1u : (VexL ? 8u : 4u);
++        for (CSM_U32 I = 0u; I < N; I++) {
++          float X = A.F32[I], Y = B.F32[I];
++          switch (Op) {
++            case 0x51: R.F32[I] = CsmSqrtF(Y); break;
++            case 0x52: R.F32[I] = 1.0f / CsmSqrtF(Y); break;
++            case 0x53: R.F32[I] = 1.0f / Y; break;
++            case 0x58: R.F32[I] = X + Y; break;
++            case 0x59: R.F32[I] = X * Y; break;
++            case 0x5C: R.F32[I] = X - Y; break;
++            case 0x5D: R.F32[I] = (X < Y) ? X : Y; break;
++            case 0x5E: R.F32[I] = X / Y; break;
++            case 0x5F: R.F32[I] = (X > Y) ? X : Y; break;
++          }
++        }
++      } else {  // Double
++        CSM_U32 N = IsScalar ? 1u : (VexL ? 4u : 2u);
++        for (CSM_U32 I = 0u; I < N; I++) {
++          double X = A.F64[I], Y = B.F64[I];
++          switch (Op) {
++            case 0x51: R.F64[I] = CsmSqrtD(Y); break;
++            case 0x58: R.F64[I] = X + Y; break;
++            case 0x59: R.F64[I] = X * Y; break;
++            case 0x5C: R.F64[I] = X - Y; break;
++            case 0x5D: R.F64[I] = (X < Y) ? X : Y; break;
++            case 0x5E: R.F64[I] = X / Y; break;
++            case 0x5F: R.F64[I] = (X > Y) ? X : Y; break;
++            default: CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE;
++          }
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, !IsScalar && VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x5A: {  // VCVTPS2PD(0), VCVTPD2PS(1), VCVTSS2SD(2), VCVTSD2SS(3)
++      if (VexPp == 0u) {
++        CSM_YMM S, R; CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VexL ? 16u : 8u, &S)) return CSM_FALSE;
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.F64[I] = (double)S.F32[I];
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      } else if (VexPp == 1u) {
++        CSM_YMM S; CSM_XMM R; R.U64[0] = R.U64[1] = 0ULL;
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.F32[I] = (float)S.F64[I];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else if (VexPp == 2u) {
++        CSM_XMM S, R = Cpu->Xmm[Vvvv];
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 4u, &S)) return CSM_FALSE;
++        R.F64[0] = (double)S.F32[0];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else {
++        CSM_XMM S, R = Cpu->Xmm[Vvvv];
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &S)) return CSM_FALSE;
++        R.F32[0] = (float)S.F64[0];
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x5B: {  // VCVTDQ2PS(0), VCVTPS2DQ(1), VCVTTPS2DQ(2)
++      if (VexPp == 3u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM S, R; CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++      CSM_U32 N = VexL ? 8u : 4u;
++      if (VexPp == 0u) {
++        for (CSM_U32 I = 0u; I < N; I++) R.F32[I] = (float)S.S32[I];
++      } else {
++        CSM_U32 Rc = (VexPp == 2u) ? 3u : MxRc;
++        for (CSM_U32 I = 0u; I < N; I++) R.S32[I] = CsmDoubleToS32((double)S.F32[I], Rc);
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0xE6: {  // VCVTTPD2DQ(1), VCVTDQ2PD(2), VCVTPD2DQ(3)
++      if (VexPp == 2u) {
++        CSM_YMM S, R; CsmZeroMem(&R, sizeof(R));
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VexL ? 16u : 8u, &S)) return CSM_FALSE;
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.F64[I] = (double)S.S32[I];
++        VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      } else if (VexPp == 1u || VexPp == 3u) {
++        CSM_YMM S; CSM_XMM R; R.U64[0] = R.U64[1] = 0ULL;
++        if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++        CSM_U32 Rc = (VexPp == 1u) ? 3u : MxRc;
++        for (CSM_U32 I = 0u; I < (VexL ? 4u : 2u); I++) R.S32[I] = CsmDoubleToS32(S.F64[I], Rc);
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      } else {
++        CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++        return CSM_FALSE;
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x6E: {  // VMOVD / VMOVQ xmm, r/m32/64 (66, L=0)
++      if (VexPp != 1u || VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_U64 Val;
++      if (!SseReadGprRm(M, &Mrm, NextRip, AddrSize, (Is64 && VexW) ? 8u : 4u, &Val)) return CSM_FALSE;
++      CSM_XMM R; R.U64[0] = Val; R.U64[1] = 0ULL;
++      VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++      return CSM_TRUE;
++    }
++
++    case 0x7E: {  // VMOVD/Q r/m, xmm (66) | VMOVQ xmm, xmm/m64 (F3)
++      if (VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      if (VexPp == 2u) {
++        CSM_XMM S, R;
++        if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &S)) return CSM_FALSE;
++        R.U64[0] = S.U64[0]; R.U64[1] = 0ULL;
++        VexSetXmmZeroHi(Cpu, Mrm.Reg, R);
++        return CSM_TRUE;
++      }
++      if (VexPp != 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      return SseWriteGprRm(M, &Mrm, NextRip, AddrSize, (Is64 && VexW) ? 8u : 4u, Cpu->Xmm[Mrm.Reg].U64[0]);
++    }
++
++    case 0xD6: {  // VMOVQ xmm/m64, xmm (66, L=0)
++      if (VexPp != 1u || VexL) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      if (!Mrm.IsMem) {
++        CSM_XMM R; R.U64[0] = Cpu->Xmm[Mrm.Reg].U64[0]; R.U64[1] = 0ULL;
++        VexSetXmmZeroHi(Cpu, Mrm.Rm, R);
++        return CSM_TRUE;
++      }
++      return SseWriteXmmRm(M, &Mrm, NextRip, AddrSize, 8u, &Cpu->Xmm[Mrm.Reg]);
++    }
++
++    case 0x6F:    // VMOVDQA(1) / VMOVDQU(2) [reg <- rm]
++    case 0xF0: {  // VLDDQU(3) [reg <- m]
++      if ((Op == 0x6Fu && VexPp != 1u && VexPp != 2u) || (Op == 0xF0u && (VexPp != 3u || !Mrm.IsMem))) {
++        CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++        return CSM_FALSE;
++      }
++      if (Op == 0x6Fu && VexPp == 1u && Mrm.IsMem) {
++        CSM_U64 Ea = SseResolveEa(&Mrm, NextRip, AddrSize);
++        if ((Ea & (VecSz - 1u)) != 0ULL) { CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0); return CSM_FALSE; }
++      }
++      CSM_YMM S;
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S)) return CSM_FALSE;
++      VexSetYmm(Cpu, Mrm.Reg, &S, VexL);
++      return CSM_TRUE;
++    }
++
++    case 0x7F:    // VMOVDQA(1) / VMOVDQU(2) [rm <- reg]
++    case 0xE7: {  // VMOVNTDQ(1) [m <- reg]
++      if ((Op == 0x7Fu && VexPp != 1u && VexPp != 2u) || (Op == 0xE7u && (VexPp != 1u || !Mrm.IsMem))) {
++        CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++        return CSM_FALSE;
++      }
++      if (VexPp == 1u && Mrm.IsMem) {
++        CSM_U64 Ea = SseResolveEa(&Mrm, NextRip, AddrSize);
++        if ((Ea & (VecSz - 1u)) != 0ULL) { CsmRaiseException(M, X86_EXC_GP, CSM_TRUE, 0); return CSM_FALSE; }
++      }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Reg);
++      return VexWriteYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &S);
++    }
++
++    case 0xD7: {  // VPMOVMSKB (66, 128/256!)
++      if (VexPp != 1u || Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM S = VexGetYmm(Cpu, Mrm.Rm);
++      CSM_U32 Mask = 0u;
++      for (CSM_U32 I = 0u; I < VecSz; I++) {
++        if (S.U8[I] & 0x80u) Mask |= (1u << I);
++      }
++      Cpu->Regs[Mrm.Reg] = (CSM_U64)Mask;
++      return CSM_TRUE;
++    }
++
++    case 0xF7: {  // VMASKMOVDQU (66, L=0, reg-reg -> [RDI])
++      if (VexPp != 1u || VexL || Mrm.IsMem) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      X86_SEG_ID Seg = ((CSM_U32)SegOvr <= 5u) ? SegOvr : X86_SEG_DS;
++      CSM_U64 Dst = (AddrSize == 8u) ? Cpu->Regs[X86_RDI] :
++                    (AddrSize == 4u) ? (Cpu->Regs[X86_RDI] & 0xFFFFFFFFULL) : (Cpu->Regs[X86_RDI] & 0xFFFFULL);
++      CSM_XMM A = Cpu->Xmm[Mrm.Reg], Msk = Cpu->Xmm[Mrm.Rm];
++      for (CSM_U32 I = 0u; I < 16u; I++) {
++        if (Msk.U8[I] & 0x80u) {
++          if (!CsmMemWrite(M, Seg, Dst + I, 1u, &A.U8[I])) return CSM_FALSE;
++        }
++      }
++      return CSM_TRUE;
++    }
++
++    case 0x7C: case 0x7D: case 0xD0: {  // VHADD / VHSUB / VADDSUB PS(3)/PD(1) (128/256 in-lane)
++      if (VexPp != 1u && VexPp != 3u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, VecSz, &B)) return CSM_FALSE;
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        if (VexPp == 1u) {
++          if (Op == 0x7Cu)      { R.Xmm[L].F64[0] = A.Xmm[L].F64[0] + A.Xmm[L].F64[1]; R.Xmm[L].F64[1] = B.Xmm[L].F64[0] + B.Xmm[L].F64[1]; }
++          else if (Op == 0x7Du) { R.Xmm[L].F64[0] = A.Xmm[L].F64[0] - A.Xmm[L].F64[1]; R.Xmm[L].F64[1] = B.Xmm[L].F64[0] - B.Xmm[L].F64[1]; }
++          else                  { R.Xmm[L].F64[0] = A.Xmm[L].F64[0] - B.Xmm[L].F64[0]; R.Xmm[L].F64[1] = A.Xmm[L].F64[1] + B.Xmm[L].F64[1]; }
++        } else {
++          if (Op == 0x7Cu) {
++            R.Xmm[L].F32[0] = A.Xmm[L].F32[0] + A.Xmm[L].F32[1]; R.Xmm[L].F32[1] = A.Xmm[L].F32[2] + A.Xmm[L].F32[3];
++            R.Xmm[L].F32[2] = B.Xmm[L].F32[0] + B.Xmm[L].F32[1]; R.Xmm[L].F32[3] = B.Xmm[L].F32[2] + B.Xmm[L].F32[3];
++          } else if (Op == 0x7Du) {
++            R.Xmm[L].F32[0] = A.Xmm[L].F32[0] - A.Xmm[L].F32[1]; R.Xmm[L].F32[1] = A.Xmm[L].F32[2] - A.Xmm[L].F32[3];
++            R.Xmm[L].F32[2] = B.Xmm[L].F32[0] - B.Xmm[L].F32[1]; R.Xmm[L].F32[3] = B.Xmm[L].F32[2] - B.Xmm[L].F32[3];
++          } else {
++            R.Xmm[L].F32[0] = A.Xmm[L].F32[0] - B.Xmm[L].F32[0]; R.Xmm[L].F32[1] = A.Xmm[L].F32[1] + B.Xmm[L].F32[1];
++            R.Xmm[L].F32[2] = A.Xmm[L].F32[2] - B.Xmm[L].F32[2]; R.Xmm[L].F32[3] = A.Xmm[L].F32[3] + B.Xmm[L].F32[3];
++          }
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    // All Packed Integer Map 1 ops (66, 128-bit AVX & 256-bit AVX2!)
++    case 0x60: case 0x61: case 0x62: case 0x63:
++    case 0x64: case 0x65: case 0x66: case 0x67:
++    case 0x68: case 0x69: case 0x6A: case 0x6B:
++    case 0x6C: case 0x6D:
++    case 0x74: case 0x75: case 0x76:
++    case 0xD1: case 0xD2: case 0xD3: case 0xD4: case 0xD5:
++    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
++    case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE5:
++    case 0xE8: case 0xE9: case 0xEA: case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:
++    case 0xF1: case 0xF2: case 0xF3: case 0xF4: case 0xF5: case 0xF6:
++    case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: {
++      if (VexPp != 1u) { CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0); return CSM_FALSE; }
++      CSM_BOOL IsShiftByReg = (Op == 0xD1u || Op == 0xD2u || Op == 0xD3u ||
++                               Op == 0xE1u || Op == 0xE2u ||
++                               Op == 0xF1u || Op == 0xF2u || Op == 0xF3u);
++      CSM_YMM A = VexGetYmm(Cpu, Vvvv), B, R;
++      CsmZeroMem(&R, sizeof(R));
++      // AVX2 shift-by-register ALWAYS reads a 128-bit XMM/m128 count operand (even when L=1)!
++      if (!VexReadYmmRm(M, &Mrm, NextRip, AddrSize, IsShiftByReg ? 16u : VecSz, &B)) return CSM_FALSE;
++      CSM_U64 ShiftCnt = B.U64[0];
++      for (CSM_U32 L = 0u; L < Lanes; L++) {
++        if (!VexExecPackedIntLane(Op, A.Xmm[L], B.Xmm[L], ShiftCnt, &R.Xmm[L])) {
++          CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++          return CSM_FALSE;
++        }
++      }
++      VexSetYmm(Cpu, Mrm.Reg, &R, VexL);
++      return CSM_TRUE;
++    }
++
++    default:
++      CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
++      return CSM_FALSE;
++  }
++}
+-- 
+2.54.0 (Apple Git-157)
+

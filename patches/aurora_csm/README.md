@@ -176,3 +176,47 @@ and patched in lexical order using the patches in this directory, keeping
       natively into 1280×720 rather than downgrading to 1024×768 / 800×600, while keeping standard
       legacy VBE modes (including `0x0115` `800×600×32`) in `vbe_mode_table` for direct `INT 10h`
       callers.
+
+15. **`0015-isa-aesni-pclmulqdq-shani.patch`**
+    - Adds full Intel SDM interpreter + native Apple Silicon ARMv8 Crypto Extension JIT lowering
+      for all 14 **AES-NI**, **PCLMULQDQ**, and **SHA-NI** instructions:
+      - **AES-NI / PCLMULQDQ**: `AESIMC`, `AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`,
+        `AESKEYGENASSIST`, and `PCLMULQDQ` (lowered via `AESE`/`AESMC`, `AESD`/`AESIMC`, `PMULL`/
+        `PMULL2` with exact 128-bit endianness/round-key semantics).
+      - **SHA-NI**: `SHA1NEXTE`, `SHA1MSG1`, `SHA1MSG2`, `SHA1RNDS4`, `SHA256RNDS2` (2-round
+        extraction via lanes 2..3 of `SHA256H`/`SHA256H2`), `SHA256MSG1` (`SHA256SU0`), and
+        `SHA256MSG2` (`SHA256SU1`).
+    - Probes `ID_AA64ISAR0_EL1` (`FeatAes`, `FeatSha1`, `FeatSha2`) at JIT init, advertises
+      `CPUID.01H:ECX[1]` (`PCLMULQDQ`), `CPUID.01H:ECX[25]` (`AES`), and `CPUID.07H.0:EBX[29]`
+      (`SHA`), and verified 899/899 bit-exact against FIPS-197 (AES-128) and FIPS-180-4
+      (SHA-1/SHA-256) test vectors.
+
+16. **`0016-isa-xsave-avx-avx2-fma3-f16c-bmi-interp.patch`**
+    - Adds `CSM_XMM YmmHi[16]` to `CSM_CPU_STATE` (`AuroraCsmMachine.h`), implements full
+      `XSAVE`/`XSAVEOPT`/`XRSTOR` (`AuroraCsmSseFpu.c`, including 64-byte alignment, `XSTATE_BV`/
+      `XCOMP_BV`/reserved-byte `#GP` validation, `YMM_Hi128` at `+576`, and init-state reset),
+      and enforces `CR4.OSXSAVE` and `XCR0` validation in `XGETBV`/`XSETBV` (`AuroraCsmCpu.c`).
+    - Adds a complete VEX (`0xC4`/`0xC5`, with 32-bit `LES`/`LDS` disambiguation) interpreter in
+      `AuroraCsmVex.inc` covering **BMI1** (`ANDN`, `BEXTR`, `BLSI`, `BLSMSK`, `BLSR`),
+      **BMI2** (`BZHI`, `MULX`, `PDEP`, `PEXT`, `RORX`, `SARX`, `SHLX`, `SHRX`), **F16C**
+      (`VCVTPH2PS`, `VCVTPS2PH`), all 30 **FMA3** opcodes (`96..BF`, W0/W1, L0/L1, single-rounding
+      ARM64 `fmadd`), and complete **AVX / AVX2** (128/256-bit Map 1/2/3 ALU, all 32 `VCMP`
+      predicates, broadcasts, cross-lane permutes, masked loads/stores, variable shifts, VSIB
+      gathers, `VZEROUPPER`/`VZEROALL`, `VAES*`, `VPCLMULQDQ`).
+    - Exposes full x86-64-v3 `CPUID` leaves in `AuroraCsmMmu.c`: Leaf `0x00` max leaf `0x0D`;
+      Leaf `0x01:ECX` `FMA(12)`, `MOVBE(22)`, `XSAVE(26)`, dynamic `OSXSAVE(27)`, `AVX(28)`,
+      `F16C(29)`; Leaf `0x07.0:EBX` `BMI1(3)`, `AVX2(5)`, `BMI2(8)`; Leaf `0x0D` SubLeaves `0..2`
+      (`XSAVEOPT`, `YMM_Hi128` size 256 at offset 576); Leaf `0x80000001:ECX` `ABM/LZCNT(5)`.
+
+17. **`0017-jit-vex-avx-avx2-fma3-f16c-bmi-movbe.patch`**
+    - Adds native AArch64 NEON / FMA / Crypto / GPR JIT lowering in `AuroraCsmJitVexA64.inc`
+      (included from `AuroraCsmJitA64.c`) for `MOVBE`, **BMI1/BMI2** (`RORX`, `SHLX`, `SARX`,
+      `SHRX`, `MULX`, `ANDN`, `BLSR`, `BLSMSK`, `BLSI`, `BZHI`), `VZEROUPPER`/`VZEROALL`, and
+      128-bit & 256-bit **AVX / AVX2 / FMA3 / F16C / VAES / VPCLMULQDQ** across VEX Maps 1, 2,
+      and 3 (verified 2,979/2,979 VEX + 899/899 Crypto + 4,942/4,942 core JIT differential cases
+      with 0 failures).
+    - Keeps `XMM0..15` permanently pinned in `V16..V31` and `YmmHi[0..15]` in L1-hot
+      `CSM_CPU_STATE`, uses single-instruction fault-atomic `LDP Q`/`STP Q` with HWMMU ExTable
+      tracking for 256-bit memory operands, keys JIT blocks on `AvxReady` (`CR4.OSXSAVE` +
+      `XCR0[2:1]==3` + `!CR0.TS` + `!CR0.EM`), and wires VEX/BMI/MOVBE flag liveness into
+      `JitPrescanFlagLiveness`.

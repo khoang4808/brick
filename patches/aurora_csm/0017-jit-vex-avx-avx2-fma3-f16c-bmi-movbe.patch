@@ -1,0 +1,2446 @@
+From 369550541e31576e99d28c624657ae8b4543dde9 Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 11:36:51 +0700
+Subject: [PATCH] AuroraCsm: add native AArch64 NEON/FMA/Crypto/GPR JIT for VEX
+ (AVX/AVX2/FMA3/F16C/BMI/VAES) and MOVBE
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmJitA64.c      |  148 ++-
+ AuroraCsmJitVexA64.inc | 2169 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 2311 insertions(+), 6 deletions(-)
+ create mode 100644 AuroraCsmJitVexA64.inc
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 2a772ee..08a61f5 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -284,6 +284,7 @@ typedef struct {
+   CSM_BOOL        Is64;
+   CSM_BOOL        Cpl3;
+   CSM_BOOL        SseReady;
++  CSM_BOOL        AvxReady;
+   CSM_BOOL        JustZeroedEdx;    // TRUE iff immediately preceding insn zeroed 32/64-bit EDX/RDX
+   CSM_U32         LiveFlags;        // OSZAPC bits live after current instruction
+   CSM_BOOL        NeedNzcv;         // TRUE if next instruction can fuse live hardware NZCV
+@@ -1064,10 +1065,13 @@ static inline void EmitMmxStore(JIT_EMIT *E, CSM_U32 SrcV, CSM_U32 MmxIdx) {
+   EmitStrH(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, FpuSw));
+ }
+ static inline void EmitLdpQOff(JIT_EMIT *E, CSM_U32 Vt1, CSM_U32 Vt2, CSM_U32 Rn, CSM_S32 ByteOff) {
++  if (E->HwMmuActive && Rn == A64_X5) RecordHwExSite(E, E->Pos);
+   CSM_U32 Imm7 = ((CSM_U32)(ByteOff >> 4)) & 0x7Fu;
+   EmitWord(E, 0xAD400000u | (Imm7 << 15) | ((Vt2 & 31u) << 10) | ((Rn & 31u) << 5) | (Vt1 & 31u));
+ }
+ static inline void EmitStpQOff(JIT_EMIT *E, CSM_U32 Vt1, CSM_U32 Vt2, CSM_U32 Rn, CSM_S32 ByteOff) {
++  if (Rn == A64_X5) E->MemCache.HasStoreVal = CSM_FALSE;
++  if (E->HwMmuActive && Rn == A64_X5) RecordHwExSite(E, E->Pos);
+   CSM_U32 Imm7 = ((CSM_U32)(ByteOff >> 4)) & 0x7Fu;
+   EmitWord(E, 0xAD000000u | (Imm7 << 15) | ((Vt2 & 31u) << 10) | ((Rn & 31u) << 5) | (Vt1 & 31u));
+ }
+@@ -1518,9 +1522,10 @@ static void EmitBailIfBitZero(JIT_EMIT *E, CSM_U32 Rt, CSM_U32 Bit) {
+   RecordFixup(E, WIdx, BIdx, FIX_TBZ);
+ }
+ 
+-// Check AddrReg alignment for AlignBytes (4, 8, or 16); bails cleanly if misaligned. Clobbers X4.
++// Check AddrReg alignment for AlignBytes (2, 4, 8, 16, or 32); bails cleanly if misaligned. Clobbers X4.
+ static void EmitBailIfUnaligned(JIT_EMIT *E, CSM_U32 AddrReg, CSM_U32 AlignBytes) {
+-  CSM_U32 Bits = (AlignBytes == 16u) ? 4u : (AlignBytes == 8u) ? 3u : (AlignBytes == 4u) ? 2u : 1u;
++  CSM_U32 Bits = (AlignBytes == 32u) ? 5u : (AlignBytes == 16u) ? 4u :
++                 (AlignBytes == 8u)  ? 3u : (AlignBytes == 4u)  ? 2u : 1u;
+   EmitUbfx(E, CSM_FALSE, A64_X4, AddrReg, 0u, Bits);
+   EmitBailIfNonZero(E, CSM_FALSE, A64_X4);
+ }
+@@ -3177,6 +3182,8 @@ static CSM_U32 EmitLoadXmmSrc128(JIT_EMIT *E, const X86_MODRM *M, CSM_U32 AddrSi
+   return ScratchV;
+ }
+ 
++#include "AuroraCsmJitVexA64.inc"
++
+ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32 PageRem,
+                                        CSM_U64 CurRip, CSM_U32 InsnsDone, CSM_U32 *InsnLenOut) {
+   CSM_BOOL PrevZeroedEdx = E->JustZeroedEdx;
+@@ -3250,6 +3257,13 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+   E->CurInsnsDone = InsnsDone;
+   E->CurBailIdx   = 0xFFFFFFFFu;
+ 
++  // =========================================================================
++  // VEX 2-Byte (0xC5) / 3-Byte (0xC4): AVX, AVX2, FMA3, F16C, BMI1, BMI2, VAES
++  // =========================================================================
++  if ((Op == 0xC4u || Op == 0xC5u) && !Has66 && RepPrefix == 0u && !HasLock && !HasRex) {
++    return JitTranslateVex(E, Code, MaxLen, Pos, CurRip, Op, AddrSize, SegPrefix, InsnLenOut);
++  }
++
+   // =========================================================================
+   // 2-Byte Opcodes (0x0F ...)
+   // =========================================================================
+@@ -5667,6 +5681,32 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+       return JIT_INSN_CONT;
+     }
+ 
++    // 0F 38 F0/F1 (without F2/F3): MOVBE r16/32/64, m16/32/64 & m16/32/64, r16/32/64
++    if (!HasLock && RepPrefix == 0u && Op2 == 0x38u && Pos < MaxLen &&
++        (Code[Pos] == 0xF0u || Code[Pos] == 0xF1u)) {
++      CSM_U8 Op3 = Code[Pos++];
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || M.Mod == 3u) {
++        return JIT_INSN_UNSUP;
++      }
++      CSM_U32 Size    = ResolveOpSize(E->Is64, Rex, Has66);
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 RevOp   = (Size == 2u) ? 0x5AC00463u : (Size == 4u) ? 0x5AC00863u : 0xDAC00C63u;
++      if (Op3 == 0xF0u) {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++        EmitHostLoad(E, A64_X3, Size);
++        EmitWord(E, RevOp); // REV16/REV32/REV X3, X3
++        EmitStoreGpr(E, A64_X3, M.Reg, Size, HasRex);
++      } else {
++        EmitLoadGpr(E, A64_X3, M.Reg, Size, HasRex);
++        EmitWord(E, RevOp);
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_TRUE);
++        EmitHostStore(E, A64_X3, Size);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
+     // All remaining 0F opcodes reject F2/F3 prefixes
+     if (RepPrefix != 0u) {
+       return JIT_INSN_UNSUP;
+@@ -9367,6 +9407,90 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+       Term = CSM_TRUE; Ok = CSM_TRUE;
+     } else if (Op == 0xEBu || Op == 0xE9u || Op == 0xE8u || Op == 0xC3u || Op == 0xC2u) {
+       Term = CSM_TRUE; Ok = CSM_TRUE;
++    } else if ((Op == 0xC4u || Op == 0xC5u) && !Has66 && Rep == 0u && !HasLock && Rex == 0u) {
++      // VEX prescan: recognize non-flag-touching & flag-killing VEX ops so dead-flag elision
++      // flows right across AVX/AVX2/FMA3/BMI loops!
++      CSM_U8 VMap = 0u, VPp = 0u, VRex = 0u;
++      CSM_BOOL VL = CSM_FALSE, VOk = CSM_FALSE;
++      if (Op == 0xC5u && Pos < MaxLen) {
++        CSM_U8 B1 = C[Pos++];
++        if (Is64 || (B1 & 0xC0u) == 0xC0u) {
++          VMap = 1u; VL = ((B1 >> 2) & 1u) != 0u; VPp = B1 & 3u;
++          VRex = Is64 ? (CSM_U8)((((~B1) >> 7) & 1u) << 2) : 0u;
++          VOk  = CSM_TRUE;
++        }
++      } else if (Op == 0xC4u && Pos + 1u < MaxLen) {
++        CSM_U8 B1 = C[Pos++], B2 = C[Pos++];
++        if (Is64 || (B1 & 0xC0u) == 0xC0u) {
++          VMap = B1 & 0x1Fu; VL = ((B2 >> 2) & 1u) != 0u; VPp = B2 & 3u;
++          CSM_U8 VR = Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
++          CSM_U8 VX = Is64 ? (CSM_U8)(((~B1) >> 6) & 1u) : 0u;
++          CSM_U8 VB = Is64 ? (CSM_U8)(((~B1) >> 5) & 1u) : 0u;
++          VRex = (CSM_U8)((((B2 >> 7) & 1u) << 3) | (VR << 2) | (VX << 1) | VB);
++          VOk  = CSM_TRUE;
++        }
++      }
++      if (VOk && Pos < MaxLen) {
++        CSM_U8 VOp = C[Pos++];
++        if (VMap == 3u && VPp == 3u && VOp == 0xF0u && !VL) { // RORX
++          if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
++            Pos++; if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++          }
++        } else if (VMap == 2u && !VL && ((VPp >= 1u && VPp <= 3u && VOp == 0xF7u) || (VPp == 3u && VOp == 0xF6u))) { // SHLX/SARX/SHRX/MULX
++          if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++            if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++          }
++        } else if (VMap == 2u && !VL && VPp == 0u && (VOp == 0xF2u || VOp == 0xF3u || VOp == 0xF5u)) { // ANDN/BLSR/BLSMSK/BLSI/BZHI
++          if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++            if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++          }
++        } else if (E != NULL && E->AvxReady) {
++          if (VMap == 1u && VOp == 0x77u && VPp == 0u) { // VZEROUPPER / VZEROALL
++            Ok = CSM_TRUE;
++          } else if (VMap == 1u && (VOp == 0x2Eu || VOp == 0x2Fu) && VPp <= 1u) { // VUCOMIS*/VCOMIS*
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++            }
++          } else if (VMap == 1u && (VOp == 0x70u || VOp == 0x71u || VOp == 0x72u || VOp == 0x73u ||
++                                    VOp == 0xC2u || VOp == 0xC4u || VOp == 0xC5u || VOp == 0xC6u)) {
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
++              Pos++; if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++            }
++          } else if (VMap == 1u && VOp != 0x12u && VOp != 0x13u && VOp != 0x16u && VOp != 0x17u &&
++                     VOp != 0x2Cu && VOp != 0x2Du && VOp != 0xAEu && VOp != 0xF7u) {
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++              if (Mod.Mod != 3u || (VOp == 0x5Bu && VPp == 1u) || (VOp == 0xE6u && VPp == 3u)) Rd = X86_FLAGS_OSZAPC;
++              Ok = CSM_TRUE;
++            }
++          } else if (VMap == 2u && VPp == 1u && (VOp == 0x0Eu || VOp == 0x0Fu || VOp == 0x17u)) { // VTEST/VPTEST
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Wr = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++            }
++          } else if (VMap == 2u && VPp == 1u &&
++                     ((VOp >= 0x96u && VOp <= 0x9Fu) || (VOp >= 0xA6u && VOp <= 0xAFu) || (VOp >= 0xB6u && VOp <= 0xBFu) ||
++                      VOp == 0x00u || VOp == 0x04u || VOp == 0x13u || VOp == 0x16u ||
++                      VOp == 0x18u || VOp == 0x19u || VOp == 0x1Au || (VOp >= 0x1Cu && VOp <= 0x1Eu) ||
++                      (VOp >= 0x20u && VOp <= 0x25u) || (VOp >= 0x28u && VOp <= 0x2Bu) ||
++                      (VOp >= 0x30u && VOp <= 0x40u) || (VOp >= 0x45u && VOp <= 0x47u) ||
++                      (VOp >= 0x58u && VOp <= 0x5Au) || VOp == 0x78u || VOp == 0x79u ||
++                      (VOp >= 0xDBu && VOp <= 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u))) {
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod)) {
++              if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC; Ok = CSM_TRUE;
++            }
++          } else if (VMap == 3u && VPp == 1u &&
++                     (VOp == 0x00u || VOp == 0x01u || VOp == 0x02u || VOp == 0x04u || VOp == 0x05u || VOp == 0x06u ||
++                      (VOp >= 0x08u && VOp <= 0x0Fu) || (VOp >= 0x14u && VOp <= 0x19u) || VOp == 0x1Du ||
++                      VOp == 0x20u || VOp == 0x22u || VOp == 0x38u || VOp == 0x39u || VOp == 0x46u ||
++                      (VOp >= 0x4Au && VOp <= 0x4Cu) ||
++                      (VOp == 0x44u && !VL && E->Ctx && E->Ctx->FeatAes >= 2u) ||
++                      (VOp == 0xDFu && !VL && E->Ctx && E->Ctx->FeatAes >= 1u))) {
++            if (DecodeModRm(C, MaxLen, &Pos, Is64, VRex, &Mod) && Pos < MaxLen) {
++              Pos++; if (Mod.Mod != 3u || (VOp >= 0x08u && VOp <= 0x0Bu) || VOp == 0x1Du) Rd = X86_FLAGS_OSZAPC;
++              Ok = CSM_TRUE;
++            }
++          }
++        }
++      }
+     } else if (Op == 0x0Fu && Pos < MaxLen) {
+       CSM_U8 Op2 = C[Pos++];
+       if (Rep == 0xF3u && Op2 == 0x1Eu && DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod)) {
+@@ -9386,6 +9510,13 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+           if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
+           Ok = CSM_TRUE;
+         }
++      } else if (Rep == 0u && Op2 == 0x38u && Pos < MaxLen &&
++                 (C[Pos] == 0xF0u || C[Pos] == 0xF1u)) {
++        Pos++;
++        if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Mod.Mod != 3u) {
++          Rd = X86_FLAGS_OSZAPC;
++          Ok = CSM_TRUE;
++        }
+       } else if (Rep == 0u && Op2 >= 0x80u && Op2 <= 0x8Fu && !Has66 && Pos + 4u <= MaxLen) {
+         CSM_S32 Rel = (CSM_S32)CsmReadLe32(C + Pos);
+         Pos += 4u;
+@@ -10089,7 +10220,7 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+                                         CSM_U64 LinearRip, CSM_U64 PhysRip, CSM_U64 PhysPage,
+                                         const CSM_U8 *CodePtr, CSM_U32 PageRem, CSM_BOOL CodeIsRam,
+                                         CSM_U32 KeyFlags, CSM_BOOL Is64, CSM_BOOL Cpl3,
+-                                        CSM_BOOL TsoActive, CSM_BOOL SseReady, CSM_U32 Slot,
++                                        CSM_BOOL TsoActive, CSM_BOOL SseReady, CSM_BOOL AvxReady, CSM_U32 Slot,
+                                         CSM_BOOL IsGlobalPage,
+                                         CSM_U32 StartPageGen2,
+                                         CSM_U8 CrossIsGlobal, CSM_U32 CrossTlbGen,
+@@ -10131,6 +10262,7 @@ static CSM_JIT_BLOCK *JitTranslateBlock(CSM_MACHINE *M, CSM_JIT_CTX *Ctx,
+   Em->Is64            = Is64;
+   Em->Cpl3            = Cpl3;
+   Em->SseReady        = SseReady;
++  Em->AvxReady        = AvxReady;
+   Em->HwMmuActive     = Ctx->HwMmuActive;
+   Em->JustZeroedEdx   = CSM_FALSE;
+   Em->LiveFlags       = X86_FLAGS_OSZAPC;
+@@ -11236,6 +11368,9 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+     CSM_BOOL TsoActive = (Cpu->TsoActive != 0u);
+     CSM_BOOL SseReady  = (((Cpu->Cr0 & (X86_CR0_EM | X86_CR0_TS)) == 0ULL) &&
+                           ((Cpu->Cr4 & X86_CR4_OSFXSR) != 0ULL));
++    CSM_BOOL AvxReady  = (SseReady &&
++                          ((Cpu->Cr4 & X86_CR4_OSXSAVE) != 0ULL) &&
++                          ((Cpu->Xcr0 & 0x6ULL) == 0x6ULL));
+     CSM_U32  PageOff   = (CSM_U32)(LinearRip & 0xFFFULL);
+     CSM_U32  PageRem   = 4096u - PageOff;
+     CSM_U64  PhysRip   = 0ULL;
+@@ -11276,7 +11411,8 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+     CSM_U32 KeyFlags = (Cpu->ModeFlags & 0x3Fu) |
+                        (Cpl3 ? 0x40u : 0u) |
+                        (TsoActive ? 0x80u : 0u) |
+-                       (SseReady ? 0x100u : 0u);
++                       (SseReady ? 0x100u : 0u) |
++                       (AvxReady ? 0x200u : 0u);
+ 
+     // Keep cross-page direct chains coherent across CR3 / INVLPG / surgical per-page SMC!
+     CSM_U32 GlobalSmc = __atomic_load_n(&Ctx->GlobalSmcGen, __ATOMIC_ACQUIRE);
+@@ -11366,7 +11502,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+ 
+       CSM_U32 GenBefore = Ctx->GlobalGen;
+       Blk = JitTranslateBlock(M, Ctx, LinearRip, PhysRip, PhysPage,
+-                              CodePtr, PageRem, CodeIsRam, KeyFlags, Is64, Cpl3, TsoActive, SseReady, Slot,
++                              CodePtr, PageRem, CodeIsRam, KeyFlags, Is64, Cpl3, TsoActive, SseReady, AvxReady, Slot,
+                               IsGlobalPage, 0u, 0u, 0u, 0xFFFFFFFFu);
+       if (Ctx->GlobalGen != GenBefore) {
+         PrevBlk = NULL;
+@@ -11446,7 +11582,7 @@ CSM_U32 CsmJitRunBurst(CSM_MACHINE *M, CSM_U32 MaxInsns) {
+             CSM_U32 GenBefore2 = Ctx->GlobalGen;
+             Blk = JitTranslateBlock(M, Ctx, LinearRip, PhysRip, PhysPage,
+                                     CrossBuf, 15u, CSM_FALSE, KeyFlags, Is64, Cpl3,
+-                                    TsoActive, SseReady, Slot,
++                                    TsoActive, SseReady, AvxReady, Slot,
+                                     IsGlobalPage, StartPg2, BothGlobal, CrossTlb,
+                                     Pg2Idx);
+             if (Ctx->GlobalGen != GenBefore2) {
+diff --git a/AuroraCsmJitVexA64.inc b/AuroraCsmJitVexA64.inc
+new file mode 100644
+index 0000000..a1ed738
+--- /dev/null
++++ b/AuroraCsmJitVexA64.inc
+@@ -0,0 +1,2169 @@
++/** @file
++  Aurora CSM - Native AArch64 NEON / FMA / Crypto / GPR JIT for:
++  VEX (AVX, AVX2, FMA3, F16C, BMI1, BMI2, VEX-AES, VPCLMULQDQ) and MOVBE.
++
++  Included directly by AuroraCsmJitA64.c inside #if CSM_JIT_AARCH64.
++  Register partition inside every VEX emitter (NEVER touches V16..V31 except DstLo):
++    V0..V3  : per-lane temporary scratch (NEVER touches V4..V7!)
++    V4      : Src2Lo when loaded from memory
++    V5      : Src2Hi (256-bit)
++    V6      : Src1Hi (256-bit)
++    V7      : DstHi  (256-bit)
++    V16..V31: permanently pinned XMM0..XMM15
++    X0..X4  : scratch GPRs (never touches X5 MemCache after EA load, never clobbers NZCV
++              on non-flag-modifying instructions!)
++
++  Copyright (c) 2026 Aurora Silicon / Brick Contributors
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++static inline CSM_U32 JitYmmHiOff(CSM_U32 XmmIdx) {
++  return (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, YmmHi) + (XmmIdx & 15u) * 16u;
++}
++
++static inline void EmitLoadYmmHiQ(JIT_EMIT *E, CSM_U32 Vd, CSM_U32 XmmIdx) {
++  EmitLdrQ(E, Vd, A64_X19, JitYmmHiOff(XmmIdx));
++}
++
++static inline void EmitStoreYmmHiQ(JIT_EMIT *E, CSM_U32 Vs, CSM_U32 XmmIdx) {
++  EmitStrQ(E, Vs, A64_X19, JitYmmHiOff(XmmIdx));
++}
++
++// Zero YmmHi[XmmIdx] without touching any vector register, GPR, or NZCV!
++static inline void EmitZeroYmmHi(JIT_EMIT *E, CSM_U32 XmmIdx) {
++  CSM_U32 Off = JitYmmHiOff(XmmIdx);
++  EmitStrX(E, A64_XZR, A64_X19, Off);
++  EmitStrX(E, A64_XZR, A64_X19, Off + 8u);
++}
++
++// Load 128-bit or 256-bit VEX Src2 (ModRM) fault-atomically BEFORE mutating any guest reg!
++// Returns Src2Lo (JitXmmV(M->Rm) if reg, else 4u). If Is256, Src2Hi is ALWAYS loaded into V5.
++static CSM_U32 EmitVexLoadSrc2(JIT_EMIT *E, const X86_MODRM *M, CSM_U32 AddrSize,
++                               CSM_U64 NextRip, CSM_U8 SegPrefix,
++                               CSM_BOOL Is256, CSM_BOOL CheckAlign) {
++  if (M->Mod == 3u) {
++    if (Is256) EmitLoadYmmHiQ(E, 5u, M->Rm);
++    return JitXmmV(M->Rm);
++  }
++  CSM_U32 Bytes = Is256 ? 32u : 16u;
++  EmitCalcEaTlb(E, M, AddrSize, NextRip, SegPrefix, Bytes, CSM_FALSE);
++  if (CheckAlign) EmitBailIfUnaligned(E, A64_X5, Bytes);
++  if (Is256) {
++    EmitLdpQOff(E, 4u, 5u, A64_X5, 0);
++  } else {
++    EmitLdrQ(E, 4u, A64_X5, 0u);
++  }
++  if (!E->TsoActive) EmitDmbIshLd(E);
++  return 4u;
++}
++
++// ---------------------------------------------------------------------------
++// Per-128-bit-lane VEX NEON emitters (use ONLY V0..V3 scratch, preserve V4..V7!)
++// ---------------------------------------------------------------------------
++
++// Packed integer binary op lane (66 0F 60..6D, 74..76, D4..FE excluding shifts-by-reg)
++static CSM_BOOL EmitVexPackedIntLane(JIT_EMIT *E, CSM_U8 Op, CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB) {
++  switch (Op) {
++    // Unpack Low / High
++    case 0x60u: EmitVecBitOp(E, 0x4E003800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP1.16B
++    case 0x61u: EmitVecBitOp(E, 0x4E403800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP1.8H
++    case 0x62u: EmitVecBitOp(E, 0x4E803800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP1.4S
++    case 0x6Cu: EmitVecBitOp(E, 0x4EC03800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP1.2D
++    case 0x68u: EmitVecBitOp(E, 0x4E007800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP2.16B
++    case 0x69u: EmitVecBitOp(E, 0x4E407800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP2.8H
++    case 0x6Au: EmitVecBitOp(E, 0x4E807800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP2.4S
++    case 0x6Du: EmitVecBitOp(E, 0x4EC07800u, DstV, SrcA, SrcB); return CSM_TRUE; // ZIP2.2D
++    // Pack
++    case 0x63u: { // VPACKSSWB
++      CSM_U32 OutV = (DstV == SrcB) ? 0u : DstV;
++      EmitVecUnaryOp(E, 0x0E214800u, OutV, SrcA); // SQXTN  .8B, .8H
++      EmitVecUnaryOp(E, 0x4E214800u, OutV, SrcB); // SQXTN2 .16B, .8H
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++      return CSM_TRUE;
++    }
++    case 0x67u: { // VPACKUSWB
++      CSM_U32 OutV = (DstV == SrcB) ? 0u : DstV;
++      EmitVecUnaryOp(E, 0x2E212800u, OutV, SrcA); // SQXTUN  .8B, .8H
++      EmitVecUnaryOp(E, 0x6E212800u, OutV, SrcB); // SQXTUN2 .16B, .8H
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++      return CSM_TRUE;
++    }
++    case 0x6Bu: { // VPACKSSDW
++      CSM_U32 OutV = (DstV == SrcB) ? 0u : DstV;
++      EmitVecUnaryOp(E, 0x0E614800u, OutV, SrcA); // SQXTN  .4H, .4S
++      EmitVecUnaryOp(E, 0x4E614800u, OutV, SrcB); // SQXTN2 .8H, .4S
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++      return CSM_TRUE;
++    }
++    // Compare
++    case 0x64u: EmitVecBitOp(E, 0x4E203400u, DstV, SrcA, SrcB); return CSM_TRUE; // CMGT.16B
++    case 0x65u: EmitVecBitOp(E, 0x4E603400u, DstV, SrcA, SrcB); return CSM_TRUE; // CMGT.8H
++    case 0x66u: EmitVecBitOp(E, 0x4EA03400u, DstV, SrcA, SrcB); return CSM_TRUE; // CMGT.4S
++    case 0x74u: EmitVecBitOp(E, 0x6E208C00u, DstV, SrcA, SrcB); return CSM_TRUE; // CMEQ.16B
++    case 0x75u: EmitVecBitOp(E, 0x6E608C00u, DstV, SrcA, SrcB); return CSM_TRUE; // CMEQ.8H
++    case 0x76u: EmitVecBitOp(E, 0x6EA08C00u, DstV, SrcA, SrcB); return CSM_TRUE; // CMEQ.4S
++    // Bitwise
++    case 0xDBu: EmitVecBitOp(E, 0x4E201C00u, DstV, SrcA, SrcB); return CSM_TRUE; // AND
++    case 0xDFu: EmitVecBitOp(E, 0x4E601C00u, DstV, SrcB, SrcA); return CSM_TRUE; // BIC (~SrcA & SrcB)
++    case 0xEBu: EmitVecBitOp(E, 0x4EA01C00u, DstV, SrcA, SrcB); return CSM_TRUE; // ORR
++    case 0xEFu: EmitVecBitOp(E, 0x6E201C00u, DstV, SrcA, SrcB); return CSM_TRUE; // EOR
++    // Add / Sub / Sat / Min / Max / Avg
++    case 0xFCu: EmitVecBitOp(E, 0x4E208400u, DstV, SrcA, SrcB); return CSM_TRUE; // ADD.16B
++    case 0xFDu: EmitVecBitOp(E, 0x4E608400u, DstV, SrcA, SrcB); return CSM_TRUE; // ADD.8H
++    case 0xFEu: EmitVecBitOp(E, 0x4EA08400u, DstV, SrcA, SrcB); return CSM_TRUE; // ADD.4S
++    case 0xD4u: EmitVecBitOp(E, 0x4EE08400u, DstV, SrcA, SrcB); return CSM_TRUE; // ADD.2D
++    case 0xF8u: EmitVecBitOp(E, 0x6E208400u, DstV, SrcA, SrcB); return CSM_TRUE; // SUB.16B
++    case 0xF9u: EmitVecBitOp(E, 0x6E608400u, DstV, SrcA, SrcB); return CSM_TRUE; // SUB.8H
++    case 0xFAu: EmitVecBitOp(E, 0x6EA08400u, DstV, SrcA, SrcB); return CSM_TRUE; // SUB.4S
++    case 0xFBu: EmitVecBitOp(E, 0x6EE08400u, DstV, SrcA, SrcB); return CSM_TRUE; // SUB.2D
++    case 0xD8u: EmitVecBitOp(E, 0x6E202C00u, DstV, SrcA, SrcB); return CSM_TRUE; // UQSUB.16B
++    case 0xD9u: EmitVecBitOp(E, 0x6E602C00u, DstV, SrcA, SrcB); return CSM_TRUE; // UQSUB.8H
++    case 0xDCu: EmitVecBitOp(E, 0x6E200C00u, DstV, SrcA, SrcB); return CSM_TRUE; // UQADD.16B
++    case 0xDDu: EmitVecBitOp(E, 0x6E600C00u, DstV, SrcA, SrcB); return CSM_TRUE; // UQADD.8H
++    case 0xE8u: EmitVecBitOp(E, 0x4E202C00u, DstV, SrcA, SrcB); return CSM_TRUE; // SQSUB.16B
++    case 0xE9u: EmitVecBitOp(E, 0x4E602C00u, DstV, SrcA, SrcB); return CSM_TRUE; // SQSUB.8H
++    case 0xECu: EmitVecBitOp(E, 0x4E200C00u, DstV, SrcA, SrcB); return CSM_TRUE; // SQADD.16B
++    case 0xEDu: EmitVecBitOp(E, 0x4E600C00u, DstV, SrcA, SrcB); return CSM_TRUE; // SQADD.8H
++    case 0xDAu: EmitVecBitOp(E, 0x6E206C00u, DstV, SrcA, SrcB); return CSM_TRUE; // UMIN.16B
++    case 0xDEu: EmitVecBitOp(E, 0x6E206400u, DstV, SrcA, SrcB); return CSM_TRUE; // UMAX.16B
++    case 0xEAu: EmitVecBitOp(E, 0x4E606C00u, DstV, SrcA, SrcB); return CSM_TRUE; // SMIN.8H
++    case 0xEEu: EmitVecBitOp(E, 0x4E606400u, DstV, SrcA, SrcB); return CSM_TRUE; // SMAX.8H
++    case 0xE0u: EmitVecBitOp(E, 0x6E201400u, DstV, SrcA, SrcB); return CSM_TRUE; // URHADD.16B
++    case 0xE3u: EmitVecBitOp(E, 0x6E601400u, DstV, SrcA, SrcB); return CSM_TRUE; // URHADD.8H
++    case 0xD5u: EmitVecBitOp(E, 0x4E609C00u, DstV, SrcA, SrcB); return CSM_TRUE; // MUL.8H
++    // Multiply high / PMULUDQ / PMADDWD / PSADBW
++    case 0xE4u: // VPMULHUW
++    case 0xE5u: { // VPMULHW
++      CSM_U32 Mull1 = (Op == 0xE4u) ? 0x2E60C000u : 0x0E60C000u; // UMULL/SMULL  .4S, .4H, .4H
++      CSM_U32 Mull2 = (Op == 0xE4u) ? 0x6E60C000u : 0x4E60C000u; // UMULL2/SMULL2 .4S, .8H, .8H
++      EmitVecBitOp(E, Mull1, 0u, SrcA, SrcB);
++      EmitVecBitOp(E, Mull2, 2u, SrcA, SrcB);
++      EmitVecBitOp(E, 0x4E405800u, DstV, 0u, 2u); // UZP2 .8H, V0.8H, V2.8H
++      return CSM_TRUE;
++    }
++    case 0xF4u: { // VPMULUDQ
++      EmitVecBitOp(E, 0x4E801800u, 0u, SrcA, SrcA); // UZP1 V0.4S
++      EmitVecBitOp(E, 0x4E801800u, 2u, SrcB, SrcB); // UZP1 V2.4S
++      EmitVecBitOp(E, 0x2EA0C000u, DstV, 0u, 2u);   // UMULL DstV.2D, V0.2S, V2.2S
++      return CSM_TRUE;
++    }
++    case 0xF5u: { // VPMADDWD
++      EmitVecBitOp(E, 0x0E60C000u, 0u, SrcA, SrcB); // SMULL  V0.4S, SrcA.4H, SrcB.4H
++      EmitVecBitOp(E, 0x4E60C000u, 2u, SrcA, SrcB); // SMULL2 V2.4S, SrcA.8H, SrcB.8H
++      EmitVecBitOp(E, 0x4EA0BC00u, DstV, 0u, 2u);   // ADDP   DstV.4S, V0.4S, V2.4S
++      return CSM_TRUE;
++    }
++    case 0xF6u: { // VPSADBW
++      EmitVecBitOp(E, 0x6E207400u, 0u, SrcA, SrcB); // UABD   V0.16B, SrcA.16B, SrcB.16B
++      EmitVecUnaryOp(E, 0x6E202800u, 0u, 0u);       // UADDLP V0.8H, V0.16B
++      EmitVecUnaryOp(E, 0x6E602800u, 0u, 0u);       // UADDLP V0.4S, V0.8H
++      EmitVecUnaryOp(E, 0x6EA02800u, DstV, 0u);     // UADDLP DstV.2D, V0.4S
++      return CSM_TRUE;
++    }
++    default: return CSM_FALSE;
++  }
++}
++
++// Per-128-bit-lane VEX VCMP (ALL 32 predicates: Pred = Imm & 0x0F!)
++static void EmitVexCmpLane(JIT_EMIT *E, CSM_BOOL IsDouble, CSM_U32 Pred,
++                           CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB) {
++  CSM_U32 Fcmeq = IsDouble ? 0x4E60E400u : 0x4E20E400u;
++  CSM_U32 Fcmgt = IsDouble ? 0x6EE0E400u : 0x6EA0E400u;
++  CSM_U32 Fcmge = IsDouble ? 0x6E60E400u : 0x6E20E400u;
++  switch (Pred & 0x0Fu) {
++    case 0x0u: EmitVecBitOp(E, Fcmeq, DstV, SrcA, SrcB); break;
++    case 0x1u: EmitVecBitOp(E, Fcmgt, DstV, SrcB, SrcA); break;
++    case 0x2u: EmitVecBitOp(E, Fcmge, DstV, SrcB, SrcA); break;
++    case 0x3u:
++      EmitVecBitOp(E, Fcmeq, 0u, SrcA, SrcA);
++      EmitVecBitOp(E, Fcmeq, 2u, SrcB, SrcB);
++      EmitVecBitOp(E, 0x4E201C00u, DstV, 0u, 2u);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0x4u:
++      EmitVecBitOp(E, Fcmeq, DstV, SrcA, SrcB);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0x5u:
++      EmitVecBitOp(E, Fcmgt, DstV, SrcB, SrcA);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0x6u:
++      EmitVecBitOp(E, Fcmge, DstV, SrcB, SrcA);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0x7u:
++      EmitVecBitOp(E, Fcmeq, 0u, SrcA, SrcA);
++      EmitVecBitOp(E, Fcmeq, 2u, SrcB, SrcB);
++      EmitVecBitOp(E, 0x4E201C00u, DstV, 0u, 2u);
++      break;
++    case 0x8u: // EQ_UQ: !(A > B || B > A)
++      EmitVecBitOp(E, Fcmgt, 0u, SrcA, SrcB);
++      EmitVecBitOp(E, Fcmgt, 2u, SrcB, SrcA);
++      EmitVecBitOp(E, 0x4EA01C00u, DstV, 0u, 2u);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0x9u: // NGE_US: !(A >= B)
++      EmitVecBitOp(E, Fcmge, DstV, SrcA, SrcB);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0xAu: // NGT_US: !(A > B)
++      EmitVecBitOp(E, Fcmgt, DstV, SrcA, SrcB);
++      EmitVecUnaryOp(E, 0x6E205800u, DstV, DstV);
++      break;
++    case 0xBu: // FALSE
++      EmitVecZero16B(E, DstV);
++      break;
++    case 0xCu: // NEQ_OQ: (A > B || B > A)
++      EmitVecBitOp(E, Fcmgt, 0u, SrcA, SrcB);
++      EmitVecBitOp(E, Fcmgt, 2u, SrcB, SrcA);
++      EmitVecBitOp(E, 0x4EA01C00u, DstV, 0u, 2u);
++      break;
++    case 0xDu: EmitVecBitOp(E, Fcmge, DstV, SrcA, SrcB); break;
++    case 0xEu: EmitVecBitOp(E, Fcmgt, DstV, SrcA, SrcB); break;
++    default:   EmitWord(E, 0x4F07E7E0u | (DstV & 31u)); break; // MOVI Vd.16B, #0xFF
++  }
++}
++
++// Per-128-bit-lane VEX FMA3 packed emitter (uses V0..V2 scratch; preserves V4..V7!)
++// Computes DstV = [+/-](A * B) [+/-] C for Lo in {6,7,8,A,C,E}.
++static void EmitVexFma3PackedLane(JIT_EMIT *E, CSM_BOOL IsDouble, CSM_U8 Lo,
++                                  CSM_U32 DstV, CSM_U32 A, CSM_U32 B, CSM_U32 C) {
++  // Stage A/B if either aliases DstV so writing DstV = (+/-)C never clobbers A or B!
++  CSM_U32 Va = A, Vb = B;
++  if (Va == DstV) { EmitMovVec16B(E, 0u, Va); Va = 0u; }
++  if (Vb == DstV) { EmitMovVec16B(E, 1u, Vb); Vb = 1u; }
++  CSM_BOOL NegProd = (Lo == 0xCu || Lo == 0xEu);
++  CSM_BOOL SubC    = (Lo == 0xAu || Lo == 0xEu);
++
++  if (SubC) {
++    EmitVecUnaryOp(E, IsDouble ? 0x6EE0F800u : 0x6EA0F800u, DstV, C); // FNEG DstV, C
++  } else if (Lo == 6u || Lo == 7u) {
++    // VFMADDSUB(6): negate EVEN lanes of C; VFMSUBADD(7): negate ODD lanes of C
++    if (IsDouble) {
++      EmitMovImm64(E, A64_X2, (Lo == 6u) ? 0x8000000000000000ULL : 0ULL);
++      EmitMovImm64(E, A64_X3, (Lo == 6u) ? 0ULL : 0x8000000000000000ULL);
++      EmitFmovFpFromGpr(E, CSM_TRUE, 2u, A64_X2);
++      EmitWord(E, 0x4E181C00u | (A64_X3 << 5) | 2u); // INS V2.D[1], X3
++    } else {
++      EmitMovImm64(E, A64_X2, (Lo == 6u) ? 0x0000000080000000ULL : 0x8000000000000000ULL);
++      EmitWord(E, 0x4E080C00u | (A64_X2 << 5) | 2u); // DUP V2.2D, X2
++    }
++    EmitVecBitOp(E, 0x6E201C00u, DstV, C, 2u); // EOR DstV, C, signmask
++  } else if (DstV != C) {
++    EmitMovVec16B(E, DstV, C);
++  }
++
++  CSM_U32 FmaOp = NegProd
++      ? (IsDouble ? 0x4EE0CC00u : 0x4EA0CC00u)  // FMLS.2D / FMLS.4S
++      : (IsDouble ? 0x4E60CC00u : 0x4E20CC00u); // FMLA.2D / FMLA.4S
++  EmitVecBitOp(E, FmaOp, DstV, Va, Vb);
++}
++
++// Per-128-bit-lane immediate packed integer shift (66 0F 71/72/73)
++static CSM_BOOL EmitVexImmShiftLane(JIT_EMIT *E, CSM_U8 Op, CSM_U32 Sub, CSM_U8 Imm,
++                                    CSM_U32 DstV, CSM_U32 SrcV) {
++  if (Op == 0x71u) {
++    if (Sub != 2u && Sub != 4u && Sub != 6u) return CSM_FALSE;
++    if (Imm == 0u)      EmitMovVec16B(E, DstV, SrcV);
++    else if (Sub == 4u) EmitVecShiftImm(E, 0x4F000400u, 16u, CSM_FALSE, DstV, SrcV, (Imm >= 16u) ? 15u : (CSM_U32)Imm);
++    else if (Imm >= 16u) EmitVecZero16B(E, DstV);
++    else if (Sub == 2u) EmitVecShiftImm(E, 0x6F000400u, 16u, CSM_FALSE, DstV, SrcV, (CSM_U32)Imm);
++    else                EmitVecShiftImm(E, 0x4F005400u, 16u, CSM_TRUE,  DstV, SrcV, (CSM_U32)Imm);
++    return CSM_TRUE;
++  }
++  if (Op == 0x72u) {
++    if (Sub != 2u && Sub != 4u && Sub != 6u) return CSM_FALSE;
++    if (Imm == 0u)      EmitMovVec16B(E, DstV, SrcV);
++    else if (Sub == 4u) EmitVecShiftImm(E, 0x4F000400u, 32u, CSM_FALSE, DstV, SrcV, (Imm >= 32u) ? 31u : (CSM_U32)Imm);
++    else if (Imm >= 32u) EmitVecZero16B(E, DstV);
++    else if (Sub == 2u) EmitVecShiftImm(E, 0x6F000400u, 32u, CSM_FALSE, DstV, SrcV, (CSM_U32)Imm);
++    else                EmitVecShiftImm(E, 0x4F005400u, 32u, CSM_TRUE,  DstV, SrcV, (CSM_U32)Imm);
++    return CSM_TRUE;
++  }
++  if (Sub != 2u && Sub != 3u && Sub != 6u && Sub != 7u) return CSM_FALSE;
++  if (Imm == 0u) {
++    EmitMovVec16B(E, DstV, SrcV);
++  } else if (Sub == 2u || Sub == 6u) {
++    if (Imm >= 64u)     EmitVecZero16B(E, DstV);
++    else if (Sub == 2u) EmitVecShiftImm(E, 0x6F000400u, 64u, CSM_FALSE, DstV, SrcV, (CSM_U32)Imm);
++    else                EmitVecShiftImm(E, 0x4F005400u, 64u, CSM_TRUE,  DstV, SrcV, (CSM_U32)Imm);
++  } else {
++    if (Imm >= 16u) EmitVecZero16B(E, DstV);
++    else {
++      EmitVecZero16B(E, 0u);
++      if (Sub == 3u) EmitVecExt16B(E, DstV, SrcV, 0u, (CSM_U32)Imm);
++      else           EmitVecExt16B(E, DstV, 0u, SrcV, 16u - (CSM_U32)Imm);
++    }
++  }
++  return CSM_TRUE;
++}
++
++// Per-128-bit-lane VPSHUFD/VPSHUFHW/VPSHUFLW (uses V0 scratch only)
++static void EmitVexPshufLane(JIT_EMIT *E, CSM_U8 Pp, CSM_U8 Imm, CSM_U32 DstV, CSM_U32 SrcV) {
++  if (Imm == 0xE4u) { EmitMovVec16B(E, DstV, SrcV); return; }
++  if (Pp == 1u) { // VPSHUFD
++    if (Imm == 0x00u || Imm == 0x55u || Imm == 0xAAu || Imm == 0xFFu) {
++      EmitVecDupS(E, DstV, SrcV, (CSM_U32)(Imm & 3u));
++    } else if (Imm == 0x4Eu) {
++      EmitVecExt16B(E, DstV, SrcV, SrcV, 8u);
++    } else if (Imm == 0xB1u) {
++      EmitVecUnaryOp(E, 0x4EA00800u, DstV, SrcV);
++    } else if (Imm == 0x1Bu) {
++      EmitVecRev4S(E, DstV, SrcV);
++    } else if (Imm == 0x44u) {
++      EmitVecDupD(E, DstV, SrcV, 0u);
++    } else if (Imm == 0xEEu) {
++      EmitVecDupD(E, DstV, SrcV, 1u);
++    } else {
++      CSM_U32 OutV = (DstV == SrcV) ? 0u : DstV;
++      EmitVecInsS(E, OutV, 0u, SrcV, (CSM_U32)(Imm & 3u));
++      EmitVecInsS(E, OutV, 1u, SrcV, (CSM_U32)((Imm >> 2) & 3u));
++      EmitVecInsS(E, OutV, 2u, SrcV, (CSM_U32)((Imm >> 4) & 3u));
++      EmitVecInsS(E, OutV, 3u, SrcV, (CSM_U32)((Imm >> 6) & 3u));
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++    }
++  } else if (Pp == 3u) { // VPSHUFLW (F2)
++    CSM_U32 OutV = (DstV == SrcV) ? 0u : DstV;
++    if (Imm == 0x00u || Imm == 0x55u || Imm == 0xAAu || Imm == 0xFFu) {
++      EmitVecDup4H(E, OutV, SrcV, (CSM_U32)(Imm & 3u));
++    } else {
++      EmitVecInsH(E, OutV, 0u, SrcV, (CSM_U32)(Imm & 3u));
++      EmitVecInsH(E, OutV, 1u, SrcV, (CSM_U32)((Imm >> 2) & 3u));
++      EmitVecInsH(E, OutV, 2u, SrcV, (CSM_U32)((Imm >> 4) & 3u));
++      EmitVecInsH(E, OutV, 3u, SrcV, (CSM_U32)((Imm >> 6) & 3u));
++    }
++    if (OutV != DstV) EmitVecInsD(E, DstV, 0u, OutV, 0u);
++    else              EmitVecInsD(E, DstV, 1u, SrcV, 1u);
++  } else { // VPSHUFHW (F3)
++    CSM_U32 OutV = (DstV == SrcV) ? 0u : DstV;
++    if (OutV == DstV) EmitVecInsD(E, DstV, 0u, SrcV, 0u);
++    EmitVecInsH(E, OutV, 4u, SrcV, 4u + (CSM_U32)(Imm & 3u));
++    EmitVecInsH(E, OutV, 5u, SrcV, 4u + (CSM_U32)((Imm >> 2) & 3u));
++    EmitVecInsH(E, OutV, 6u, SrcV, 4u + (CSM_U32)((Imm >> 4) & 3u));
++    EmitVecInsH(E, OutV, 7u, SrcV, 4u + (CSM_U32)((Imm >> 6) & 3u));
++    if (OutV != DstV) EmitVecInsD(E, DstV, 1u, OutV, 1u);
++  }
++}
++
++// Per-128-bit-lane VSHUFPS / VSHUFPD (uses V0 scratch only)
++static void EmitVexShufFpLane(JIT_EMIT *E, CSM_BOOL IsDouble, CSM_U8 LaneImm,
++                              CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB) {
++  if (IsDouble) {
++    switch (LaneImm & 3u) {
++      case 0u: EmitVecBitOp(E, 0x4EC03800u, DstV, SrcA, SrcB); break;
++      case 1u: EmitVecExt16B(E, DstV, SrcA, SrcB, 8u); break;
++      case 2u:
++        if (DstV == SrcB) { EmitVecInsD(E, 0u, 0u, SrcA, 0u); EmitVecInsD(E, 0u, 1u, SrcB, 1u); EmitMovVec16B(E, DstV, 0u); }
++        else              { if (DstV != SrcA) EmitMovVec16B(E, DstV, SrcA); EmitVecInsD(E, DstV, 1u, SrcB, 1u); }
++        break;
++      default: EmitVecBitOp(E, 0x4EC07800u, DstV, SrcA, SrcB); break;
++    }
++  } else {
++    CSM_U32 OutV = (DstV == SrcA || DstV == SrcB) ? 0u : DstV;
++    if (LaneImm == 0x44u)      EmitVecBitOp(E, 0x4EC03800u, DstV, SrcA, SrcB);
++    else if (LaneImm == 0xEEu) EmitVecBitOp(E, 0x4EC07800u, DstV, SrcA, SrcB);
++    else if (LaneImm == 0x4Eu) EmitVecExt16B(E, DstV, SrcA, SrcB, 8u);
++    else if (LaneImm == 0x88u) EmitVecBitOp(E, 0x4E801800u, DstV, SrcA, SrcB);
++    else if (LaneImm == 0xDDu) EmitVecBitOp(E, 0x4E805800u, DstV, SrcA, SrcB);
++    else {
++      EmitVecInsS(E, OutV, 0u, SrcA, (CSM_U32)(LaneImm & 3u));
++      EmitVecInsS(E, OutV, 1u, SrcA, (CSM_U32)((LaneImm >> 2) & 3u));
++      EmitVecInsS(E, OutV, 2u, SrcB, (CSM_U32)((LaneImm >> 4) & 3u));
++      EmitVecInsS(E, OutV, 3u, SrcB, (CSM_U32)((LaneImm >> 6) & 3u));
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++    }
++  }
++}
++
++// Per-128-bit-lane 66 0F 38 hot binary/unary ops (uses V0..V3 scratch only!)
++static CSM_BOOL EmitVex0F38Lane(JIT_EMIT *E, CSM_U8 Op, CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB) {
++  switch (Op) {
++    case 0x00u: // VPSHUFB
++      EmitWord(E, 0x4F04E5E2u);                                    // MOVI V2.16B, #0x8F
++      EmitVecBitOp(E, 0x4E201C00u, 2u, SrcB, 2u);                  // AND  V2, SrcB, #0x8F
++      EmitWord(E, 0x4E020000u | ((SrcA & 31u) << 5) | 0u);         // TBL  V0, {SrcA}, V2
++      EmitMovVec16B(E, DstV, 0u);
++      return CSM_TRUE;
++    case 0x04u: // VPMADDUBSW (u8*s8 -> sat s16 pairwise)
++      EmitWord(E, 0x2F08A400u | ((SrcA & 31u) << 5) | 0u);         // USHLL  V0.8H, SrcA.8B, #0
++      EmitWord(E, 0x0F08A400u | ((SrcB & 31u) << 5) | 1u);         // SSHLL  V1.8H, SrcB.8B, #0
++      EmitWord(E, 0x4E619C00u);                                    // MUL    V0.8H, V0.8H, V1.8H
++      EmitWord(E, 0x6F08A400u | ((SrcA & 31u) << 5) | 2u);         // USHLL2 V2.8H, SrcA.16B, #0
++      EmitWord(E, 0x4F08A400u | ((SrcB & 31u) << 5) | 1u);         // SSHLL2 V1.8H, SrcB.16B, #0
++      EmitWord(E, 0x4E619C42u);                                    // MUL    V2.8H, V2.8H, V1.8H
++      EmitWord(E, 0x4E421801u);                                    // UZP1   V1.8H, V0.8H, V2.8H
++      EmitWord(E, 0x4E425800u);                                    // UZP2   V0.8H, V0.8H, V2.8H
++      EmitVecBitOp(E, 0x4E600C00u, DstV, 1u, 0u);                  // SQADD  DstV.8H, V1.8H, V0.8H
++      return CSM_TRUE;
++    case 0x1Cu: EmitVecUnaryOp(E, 0x4E20B800u, DstV, SrcB); return CSM_TRUE; // VPABSB
++    case 0x1Du: EmitVecUnaryOp(E, 0x4E60B800u, DstV, SrcB); return CSM_TRUE; // VPABSW
++    case 0x1Eu: EmitVecUnaryOp(E, 0x4EA0B800u, DstV, SrcB); return CSM_TRUE; // VPABSD
++    case 0x28u: // VPMULDQ
++      EmitVecBitOp(E, 0x4E801800u, 0u, SrcA, SrcA);
++      EmitVecBitOp(E, 0x4E801800u, 2u, SrcB, SrcB);
++      EmitVecBitOp(E, 0x0EA0C000u, DstV, 0u, 2u);
++      return CSM_TRUE;
++    case 0x29u: EmitVecBitOp(E, 0x6EE08C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPCMPEQQ
++    case 0x2Bu: { // VPACKUSDW
++      CSM_U32 OutV = (DstV == SrcB) ? 0u : DstV;
++      EmitVecUnaryOp(E, 0x2E612800u, OutV, SrcA);
++      EmitVecUnaryOp(E, 0x6E612800u, OutV, SrcB);
++      if (OutV != DstV) EmitMovVec16B(E, DstV, OutV);
++      return CSM_TRUE;
++    }
++    case 0x37u: EmitVecBitOp(E, 0x4EE03400u, DstV, SrcA, SrcB); return CSM_TRUE; // VPCMPGTQ
++    case 0x38u: EmitVecBitOp(E, 0x4E206C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMINSB
++    case 0x39u: EmitVecBitOp(E, 0x4EA06C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMINSD
++    case 0x3Au: EmitVecBitOp(E, 0x6E606C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMINUW
++    case 0x3Bu: EmitVecBitOp(E, 0x6EA06C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMINUD
++    case 0x3Cu: EmitVecBitOp(E, 0x4E206400u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMAXSB
++    case 0x3Du: EmitVecBitOp(E, 0x4EA06400u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMAXSD
++    case 0x3Eu: EmitVecBitOp(E, 0x6E606400u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMAXUW
++    case 0x3Fu: EmitVecBitOp(E, 0x6EA06400u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMAXUD
++    case 0x40u: EmitVecBitOp(E, 0x4EA09C00u, DstV, SrcA, SrcB); return CSM_TRUE; // VPMULLD
++    default: return CSM_FALSE;
++  }
++}
++
++// Per-128-bit-lane AVX2 variable per-lane shift (VPSRLVD/Q=45, VPSRAVD=46, VPSLLVD/Q=47)
++static void EmitVexVarShiftLane(JIT_EMIT *E, CSM_U8 Op, CSM_BOOL Is64El,
++                                CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB) {
++  CSM_BOOL IsRight = (Op != 0x47u);
++  if (Is64El && Op != 0x46u) {
++    EmitVecUnaryOp(E, 0x2EA14800u, 2u, SrcB); // UQXTN V2.2S, SrcB.2D
++    EmitWord(E, 0x0F020403u);                 // MOVI  V3.2S, #64
++    EmitVecBitOp(E, 0x2EA06C00u, 2u, 2u, 3u); // UMIN  V2.2S, V2.2S, V3.2S
++    EmitVecUnaryOp(E, 0x2F20A400u, 2u, 2u);   // UXTL  V2.2D, V2.2S
++    if (IsRight) EmitVecUnaryOp(E, 0x6EE0B800u, 2u, 2u); // NEG V2.2D, V2.2D
++    EmitVecBitOp(E, 0x6EE04400u, DstV, SrcA, 2u);        // USHL DstV.2D, SrcA.2D, V2.2D
++  } else {
++    EmitWord(E, 0x4F010403u);                 // MOVI V3.4S, #32
++    EmitVecBitOp(E, 0x6EA06C00u, 2u, SrcB, 3u); // UMIN V2.4S, SrcB.4S, V3.4S
++    if (IsRight) EmitVecUnaryOp(E, 0x6EA0B800u, 2u, 2u); // NEG V2.4S, V2.4S
++    EmitVecBitOp(E, (Op == 0x46u) ? 0x4EA04400u : 0x6EA04400u, DstV, SrcA, 2u); // SSHL/USHL .4S
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Main VEX (0xC4 / 0xC5) JIT Translator Entry Point
++// ---------------------------------------------------------------------------
++static JIT_INSN_STATUS JitTranslateVex(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32 MaxLen,
++                                       CSM_U32 Pos, CSM_U64 CurRip, CSM_U8 VexLead,
++                                       CSM_U32 AddrSize, CSM_U8 SegPrefix,
++                                       CSM_U32 *InsnLenOut) {
++  // Decode 2-byte (C5) or 3-byte (C4) VEX prefix
++  CSM_U8 VexMap, VexVvvv, VexPp, VexRex;
++  CSM_BOOL VexW, VexL;
++
++  if (VexLead == 0xC5u) {
++    if (Pos >= MaxLen) return JIT_INSN_UNSUP;
++    CSM_U8 B1 = Code[Pos++];
++    if (!E->Is64 && (B1 & 0xC0u) != 0xC0u) return JIT_INSN_UNSUP; // LDS in 32-bit mode
++    CSM_U8 R = E->Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
++    VexMap  = 1u;
++    VexW    = CSM_FALSE;
++    VexVvvv = (CSM_U8)(((~B1) >> 3) & (E->Is64 ? 15u : 7u));
++    VexL    = ((B1 >> 2) & 1u) != 0u;
++    VexPp   = B1 & 3u;
++    VexRex  = (CSM_U8)(R << 2);
++  } else {
++    if (Pos + 1u >= MaxLen) return JIT_INSN_UNSUP;
++    CSM_U8 B1 = Code[Pos++];
++    if (!E->Is64 && (B1 & 0xC0u) != 0xC0u) return JIT_INSN_UNSUP; // LES in 32-bit mode
++    CSM_U8 B2 = Code[Pos++];
++    CSM_U8 R = E->Is64 ? (CSM_U8)(((~B1) >> 7) & 1u) : 0u;
++    CSM_U8 X = E->Is64 ? (CSM_U8)(((~B1) >> 6) & 1u) : 0u;
++    CSM_U8 B = E->Is64 ? (CSM_U8)(((~B1) >> 5) & 1u) : 0u;
++    VexMap  = B1 & 0x1Fu;
++    VexW    = ((B2 >> 7) & 1u) != 0u;
++    VexVvvv = (CSM_U8)(((~B2) >> 3) & (E->Is64 ? 15u : 7u));
++    VexL    = ((B2 >> 2) & 1u) != 0u;
++    VexPp   = B2 & 3u;
++    VexRex  = (CSM_U8)((VexW ? 8u : 0u) | (R << 2) | (X << 1) | B);
++  }
++
++  if (Pos >= MaxLen) return JIT_INSN_UNSUP;
++  CSM_U8 Op = Code[Pos++];
++
++  // =========================================================================
++  // 1. BMI1 & BMI2 GPR VEX Instructions (do NOT require E->AvxReady!)
++  // =========================================================================
++  // RORX (VEX.LZ.F2.0F3A.W0/W1 F0 /r ib) — 1-instruction ARM64 ROR, zero flags!
++  if (VexMap == 3u && VexPp == 3u && Op == 0xF0u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++    CSM_U8   Imm    = Code[Pos++];
++    CSM_BOOL Is64Op = E->Is64 && VexW;
++    CSM_U32  Size   = Is64Op ? 8u : 4u;
++    CSM_U32  Cnt    = (CSM_U32)Imm & (Is64Op ? 63u : 31u);
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    if (Cnt != 0u) {
++      EmitRorImm(E, Is64Op, A64_X3, A64_X0, Cnt);
++    } else {
++      EmitMovReg(E, Is64Op, A64_X3, A64_X0);
++    }
++    EmitStoreGpr(E, A64_X3, M.Reg, Size, CSM_TRUE);
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // SHLX(66)/SARX(F3)/SHRX(F2) (VEX.NDS.LZ.0F38.W0/W1 F7 /r) — 1-insn LSLV/ASRV/LSRV, zero flags!
++  if (VexMap == 2u && Op == 0xF7u && VexPp >= 1u && VexPp <= 3u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++    CSM_BOOL Is64Op  = E->Is64 && VexW;
++    CSM_U32  Size    = Is64Op ? 8u : 4u;
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    EmitLoadGpr(E, A64_X1, VexVvvv, Size, CSM_TRUE);
++    CSM_U32 ShOp = (VexPp == 1u) ? 0x1AC02000u : (VexPp == 2u) ? 0x1AC02800u : 0x1AC02400u;
++    EmitWord(E, ShOp | (Is64Op ? (1u << 31) : 0u) | (A64_X1 << 16) | (A64_X0 << 5) | A64_X3);
++    EmitStoreGpr(E, A64_X3, M.Reg, Size, CSM_TRUE);
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // MULX (VEX.NDS.LZ.F2.0F38.W0/W1 F6 /r) — zero flags!
++  if (VexMap == 2u && Op == 0xF6u && VexPp == 3u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++    CSM_BOOL Is64Op  = E->Is64 && VexW;
++    CSM_U32  Size    = Is64Op ? 8u : 4u;
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    // Flush any pending VirtCc BEFORE EmitUmulh so EmitStoreGpr cannot clobber X4/X2!
++    JitBeforeWriteX86Gpr(E, VexVvvv, Size, CSM_TRUE);
++    JitBeforeWriteX86Gpr(E, M.Reg, Size, CSM_TRUE);
++    if (Is64Op) {
++      EmitMul(E, CSM_TRUE, A64_X3, A64_X26, A64_X0);   // X3 = Lo (RDX * Rm)
++      EmitUmulh(E, A64_X4, A64_X26, A64_X0);           // X4 = Hi
++    } else {
++      EmitUmull(E, A64_X3, A64_X26, A64_X0);
++      EmitLsrImm(E, CSM_TRUE, A64_X4, A64_X3, 32u);    // X4 = Hi32
++      EmitMovReg(E, CSM_FALSE, A64_X3, A64_X3);        // X3 = Lo32
++    }
++    EmitStoreGpr(E, A64_X3, VexVvvv, Size, CSM_TRUE);
++    EmitStoreGpr(E, A64_X4, M.Reg,   Size, CSM_TRUE);  // SDM: Reg wins if Reg == Vvvv
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // ANDN (VEX.NDS.LZ.0F38.W0/W1 F2 /r) — ARM64 BIC / BICS!
++  if (VexMap == 2u && Op == 0xF2u && VexPp == 0u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++    CSM_BOOL Is64Op  = E->Is64 && VexW;
++    CSM_U32  Size    = Is64Op ? 8u : 4u;
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    EmitLoadGpr(E, A64_X1, VexVvvv, Size, CSM_TRUE);
++    JitDiscardVirtCc(E);
++    CSM_BOOL NeedFlags = (E->LiveFlags & X86_FLAGS_OSZAPC) != 0u;
++    // BIC X3, X0, X1  (Rm & ~Vvvv)
++    EmitWord(E, (Is64Op ? 0x8A200000u : 0x0A200000u) | (A64_X1 << 16) | (A64_X0 << 5) | A64_X3);
++    EmitStoreGpr(E, A64_X3, M.Reg, Size, CSM_TRUE);
++    if (NeedFlags) {
++      EmitMovz(E, CSM_FALSE, A64_X2, (CSM_U16)X86_FLAGS_OSZAPC, 0u);
++      EmitBicReg(E, CSM_TRUE, A64_X23, A64_X23, A64_X2);
++      EmitWord(E, (Is64Op ? 0xEA00001Fu : 0x6A00001Fu) | (A64_X3 << 16) | (A64_X3 << 5)); // ANDS XZR, X3, X3
++      EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 6u, 1u); // ZF
++      EmitCset(E, CSM_FALSE, A64_X2, A64_CC_MI);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 7u, 1u); // SF
++      EmitMarkFlagsClean(E);
++      E->NzcvKind = NZCV_LOGIC;
++    }
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // BLSR(/1), BLSMSK(/2), BLSI(/3) (VEX.NDD.LZ.0F38.W0/W1 F3 /1..3) -> dst = Vvvv!
++  if (VexMap == 2u && Op == 0xF3u && VexPp == 0u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++    CSM_U32 Sub = M.Reg & 7u;
++    if (Sub < 1u || Sub > 3u) return JIT_INSN_UNSUP;
++    CSM_BOOL Is64Op  = E->Is64 && VexW;
++    CSM_U32  Size    = Is64Op ? 8u : 4u;
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    JitDiscardVirtCc(E);
++    if (Sub == 1u) {        // BLSR: x & (x - 1)
++      EmitSubImm12(E, Is64Op, CSM_FALSE, A64_X1, A64_X0, 1u, CSM_FALSE);
++      EmitAndReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X1);
++    } else if (Sub == 2u) { // BLSMSK: x ^ (x - 1)
++      EmitSubImm12(E, Is64Op, CSM_FALSE, A64_X1, A64_X0, 1u, CSM_FALSE);
++      EmitEorReg(E, Is64Op, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0u);
++    } else {                // BLSI: x & (-x)
++      EmitSubReg(E, Is64Op, CSM_FALSE, A64_X1, A64_XZR, A64_X0, A64_SH_LSL, 0u);
++      EmitAndReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X1);
++    }
++    EmitStoreGpr(E, A64_X3, VexVvvv, Size, CSM_TRUE);
++    if ((E->LiveFlags & X86_FLAGS_OSZAPC) != 0u) {
++      EmitMovz(E, CSM_FALSE, A64_X2, (CSM_U16)X86_FLAGS_OSZAPC, 0u);
++      EmitBicReg(E, CSM_TRUE, A64_X23, A64_X23, A64_X2);
++      EmitCmpImm12(E, Is64Op, A64_X0, 0u);
++      EmitCset(E, CSM_FALSE, A64_X2, (Sub == 3u) ? A64_CC_NE : A64_CC_EQ);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 0u, 1u); // CF
++      EmitCmpImm12(E, Is64Op, A64_X3, 0u);
++      EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 6u, 1u); // ZF
++      EmitCset(E, CSM_FALSE, A64_X2, A64_CC_MI);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 7u, 1u); // SF
++      EmitMarkFlagsClean(E);
++      E->NzcvKind = NZCV_NONE;
++    }
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // BZHI (VEX.NDS.LZ.0F38.W0/W1 F5 /r)
++  if (VexMap == 2u && Op == 0xF5u && VexPp == 0u && !VexL) {
++    X86_MODRM M;
++    if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++    CSM_BOOL Is64Op  = E->Is64 && VexW;
++    CSM_U32  Size    = Is64Op ? 8u : 4u;
++    CSM_U32  Bits    = Is64Op ? 64u : 32u;
++    CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++    if (M.Mod == 3u) {
++      EmitLoadGpr(E, A64_X0, M.Rm, Size, CSM_TRUE);
++    } else {
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE);
++      EmitHostLoad(E, A64_X0, Size);
++    }
++    EmitLoadGpr(E, A64_X1, VexVvvv, 4u, CSM_TRUE);
++    JitDiscardVirtCc(E);
++    EmitUbfx(E, CSM_FALSE, A64_X1, A64_X1, 0u, 8u); // X1 = Idx (0..255)
++    // Mask = (Idx >= Bits) ? ~0 : ((1 << Idx) - 1)
++    EmitMovz(E, CSM_TRUE, A64_X2, 1u, 0u);
++    EmitWord(E, (Is64Op ? 0x9AC02000u : 0x1AC02000u) | (A64_X1 << 16) | (A64_X2 << 5) | A64_X2); // LSLV X2, 1, Idx
++    EmitSubImm12(E, Is64Op, CSM_FALSE, A64_X2, A64_X2, 1u, CSM_FALSE);
++    EmitWord(E, (Is64Op ? 0xAA2003E0u : 0x2A2003E0u) | (A64_XZR << 16) | A64_X4); // MOV X4, #-1
++    EmitCmpImm12(E, CSM_FALSE, A64_X1, Bits);
++    EmitCsel(E, Is64Op, A64_X2, A64_X4, A64_X2, A64_CC_CS); // X2 = (Idx >= Bits) ? ~0 : ((1<<Idx)-1)
++    EmitAndReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X2);
++    EmitStoreGpr(E, A64_X3, M.Reg, Size, CSM_TRUE);
++    if ((E->LiveFlags & X86_FLAGS_OSZAPC) != 0u) {
++      EmitMovz(E, CSM_FALSE, A64_X4, (CSM_U16)X86_FLAGS_OSZAPC, 0u);
++      EmitBicReg(E, CSM_TRUE, A64_X23, A64_X23, A64_X4);
++      EmitCmpImm12(E, CSM_FALSE, A64_X1, Bits);
++      EmitCset(E, CSM_FALSE, A64_X4, A64_CC_CS); // CF = (Idx >= Bits)
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X4, 0u, 1u);
++      EmitCmpImm12(E, Is64Op, A64_X3, 0u);
++      EmitCset(E, CSM_FALSE, A64_X4, A64_CC_EQ);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X4, 6u, 1u); // ZF
++      EmitCset(E, CSM_FALSE, A64_X4, A64_CC_MI);
++      EmitBfi(E, CSM_TRUE, A64_X23, A64_X4, 7u, 1u); // SF
++      EmitMarkFlagsClean(E);
++      E->NzcvKind = NZCV_NONE;
++    }
++    *InsnLenOut = Pos;
++    return JIT_INSN_CONT;
++  }
++
++  // =========================================================================
++  // 2. All SIMD VEX Instructions require E->AvxReady!
++  // =========================================================================
++  if (!E->AvxReady) return JIT_INSN_UNSUP;
++
++  // =========================================================================
++  // 3. VEX Map 1 (0F xx)
++  // =========================================================================
++  if (VexMap == 1u) {
++    // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77)
++    if (Op == 0x77u && VexPp == 0u) {
++      CSM_U32 N = E->Is64 ? 16u : 8u;
++      EmitVecZero16B(E, 0u);
++      for (CSM_U32 i = 0u; i < N; i++) {
++        EmitStoreYmmHiQ(E, 0u, i);
++        if (VexL) EmitVecZero16B(E, JitXmmV(i));
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Moves: VMOVUPS/PD (10/11), VMOVAPS/PD (28/29), VMOVNTPS/PD (2B),
++    //        VMOVDQA/DQU (6F/7F), VMOVNTDQ (E7), VLDDQU (F0)
++    CSM_BOOL IsVecMov =
++        ((Op == 0x10u || Op == 0x11u || Op == 0x28u || Op == 0x29u || Op == 0x2Bu) && VexPp <= 1u) ||
++        ((Op == 0x6Fu || Op == 0x7Fu) && (VexPp == 1u || VexPp == 2u)) ||
++        (Op == 0xE7u && VexPp == 1u) ||
++        (Op == 0xF0u && VexPp == 3u);
++    if (IsVecMov) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) ||
++          ((Op == 0x2Bu || Op == 0xE7u || Op == 0xF0u) && M.Mod == 3u)) {
++        return JIT_INSN_UNSUP;
++      }
++      CSM_BOOL IsStore   = (Op == 0x11u || Op == 0x29u || Op == 0x2Bu || Op == 0x7Fu || Op == 0xE7u);
++      CSM_BOOL NeedAlign = (Op == 0x28u || Op == 0x29u || Op == 0x2Bu || Op == 0xE7u ||
++                            ((Op == 0x6Fu || Op == 0x7Fu) && VexPp == 1u));
++      CSM_U64  NextRip   = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32  Bytes     = VexL ? 32u : 16u;
++
++      if (M.Mod == 3u) {
++        CSM_U32 SrcX = IsStore ? (CSM_U32)M.Reg : (CSM_U32)M.Rm;
++        CSM_U32 DstX = IsStore ? (CSM_U32)M.Rm  : (CSM_U32)M.Reg;
++        if (SrcX != DstX) EmitMovVec16B(E, JitXmmV(DstX), JitXmmV(SrcX));
++        if (VexL) {
++          if (SrcX != DstX) {
++            EmitLoadYmmHiQ(E, 0u, SrcX);
++            EmitStoreYmmHiQ(E, 0u, DstX);
++          }
++        } else {
++          EmitZeroYmmHi(E, DstX);
++        }
++      } else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Bytes, IsStore);
++        if (NeedAlign) EmitBailIfUnaligned(E, A64_X5, Bytes);
++        if (IsStore) {
++          if (VexL) {
++            EmitLoadYmmHiQ(E, 0u, M.Reg);
++            if (!E->TsoActive) EmitDmbIshSt(E);
++            EmitStpQOff(E, JitXmmV(M.Reg), 0u, A64_X5, 0);
++          } else {
++            if (!E->TsoActive) EmitDmbIshSt(E);
++            EmitStrQ(E, JitXmmV(M.Reg), A64_X5, 0u);
++          }
++        } else {
++          if (VexL) {
++            EmitLdpQOff(E, JitXmmV(M.Reg), 0u, A64_X5, 0);
++            if (!E->TsoActive) EmitDmbIshLd(E);
++            EmitStoreYmmHiQ(E, 0u, M.Reg);
++          } else {
++            EmitLdrQ(E, JitXmmV(M.Reg), A64_X5, 0u);
++            if (!E->TsoActive) EmitDmbIshLd(E);
++            EmitZeroYmmHi(E, M.Reg);
++          }
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Scalar VMOVSS(F3=2) / VMOVSD(F2=3) (0F 10/11)
++    if ((Op == 0x10u || Op == 0x11u) && (VexPp == 2u || VexPp == 3u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsDouble = (VexPp == 3u);
++      CSM_BOOL IsStore  = (Op == 0x11u);
++      CSM_U32  Size     = IsDouble ? 8u : 4u;
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (M.Mod == 3u) {
++        CSM_U32 DstX = IsStore ? (CSM_U32)M.Rm  : (CSM_U32)M.Reg;
++        CSM_U32 SrcX = IsStore ? (CSM_U32)M.Reg : (CSM_U32)M.Rm;
++        CSM_U32 DstV = JitXmmV(DstX), SrcV = JitXmmV(SrcX), VvvV = JitXmmV(VexVvvv);
++        if (DstV == SrcV) {
++          EmitMovVec16B(E, 0u, SrcV);
++          SrcV = 0u;
++        }
++        if (DstV != VvvV) EmitMovVec16B(E, DstV, VvvV);
++        EmitInsVecLane0(E, IsDouble, DstV, SrcV);
++        EmitZeroYmmHi(E, DstX);
++      } else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, IsStore);
++        if (IsStore) {
++          if (!E->TsoActive) EmitDmbIshSt(E);
++          if (IsDouble) EmitStrD(E, JitXmmV(M.Reg), A64_X5, 0u);
++          else          EmitStrS(E, JitXmmV(M.Reg), A64_X5, 0u);
++        } else {
++          if (IsDouble) EmitLdrD(E, JitXmmV(M.Reg), A64_X5, 0u);
++          else          EmitLdrS(E, JitXmmV(M.Reg), A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++          EmitZeroYmmHi(E, M.Reg);
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VMOVD/VMOVQ (66 0F 6E/7E, F3 0F 7E, 66 0F D6)
++    if (!VexL && ((VexPp == 1u && (Op == 0x6Eu || Op == 0x7Eu || Op == 0xD6u)) ||
++                  (VexPp == 2u && Op == 0x7Eu))) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      if (Op == 0x6Eu) {
++        CSM_U32 Size = (E->Is64 && VexW) ? 8u : 4u;
++        if (M.Mod == 3u) EmitLoadGpr(E, A64_X3, M.Rm, Size, CSM_TRUE);
++        else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_FALSE); EmitHostLoad(E, A64_X3, Size); }
++        EmitFmovFpFromGpr(E, Size == 8u, JitXmmV(M.Reg), A64_X3);
++        EmitZeroYmmHi(E, M.Reg);
++      } else if (Op == 0x7Eu && VexPp == 1u) {
++        CSM_U32 Size = (E->Is64 && VexW) ? 8u : 4u;
++        EmitFmovGprFromFp(E, Size == 8u, A64_X3, JitXmmV(M.Reg));
++        if (M.Mod == 3u) EmitStoreGpr(E, A64_X3, M.Rm, Size, CSM_TRUE);
++        else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Size, CSM_TRUE); EmitHostStore(E, A64_X3, Size); }
++      } else if (Op == 0x7Eu && VexPp == 2u) { // F3 0F 7E: VMOVQ xmm, xmm/m64
++        if (M.Mod == 3u) {
++          EmitWord(E, 0x1E604000u | ((JitXmmV(M.Rm) & 31u) << 5) | (JitXmmV(M.Reg) & 31u));
++        } else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 8u, CSM_FALSE);
++          EmitLdrD(E, JitXmmV(M.Reg), A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        EmitZeroYmmHi(E, M.Reg);
++      } else { // 66 0F D6: VMOVQ xmm/m64, xmm
++        if (M.Mod == 3u) {
++          EmitWord(E, 0x1E604000u | ((JitXmmV(M.Reg) & 31u) << 5) | (JitXmmV(M.Rm) & 31u));
++          EmitZeroYmmHi(E, M.Rm);
++        } else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 8u, CSM_TRUE);
++          if (!E->TsoActive) EmitDmbIshSt(E);
++          EmitStrD(E, JitXmmV(M.Reg), A64_X5, 0u);
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VMOVDDUP (F2 0F 12), VMOVSLDUP (F3 0F 12), VMOVSHDUP (F3 0F 16)
++    if ((Op == 0x12u && (VexPp == 2u || VexPp == 3u)) || (Op == 0x16u && VexPp == 2u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcLo = 4u;
++      if (M.Mod == 3u) {
++        SrcLo = JitXmmV(M.Rm);
++        if (VexL) EmitLoadYmmHiQ(E, 5u, M.Rm);
++      } else if (Op == 0x12u && VexPp == 3u && !VexL) {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 8u, CSM_FALSE);
++        EmitLdrD(E, 4u, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      } else {
++        SrcLo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      }
++      CSM_U32 DupOp = (VexPp == 3u) ? 0x4E080400u : ((Op == 0x12u) ? 0x4E802800u : 0x4E806800u);
++      // Note: VMOVDDUP -> DUP.2D[0]; VMOVSLDUP -> TRN1.4S(s,s); VMOVSHDUP -> TRN2.4S(s,s)
++      if (VexPp == 3u) {
++        EmitVecDupD(E, JitXmmV(M.Reg), SrcLo, 0u);
++        if (VexL) { EmitVecDupD(E, 7u, 5u, 0u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      } else {
++        EmitVecBitOp(E, DupOp, JitXmmV(M.Reg), SrcLo, SrcLo);
++        if (VexL) { EmitVecBitOp(E, DupOp, 7u, 5u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VUNPCKL/H PS/PD (0F 14/15, pp=0/1)
++    if ((Op == 0x14u || Op == 0x15u) && VexPp <= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 ZipOp = (VexPp == 1u) ? ((Op == 0x14u) ? 0x4EC03800u : 0x4EC07800u)
++                                    : ((Op == 0x14u) ? 0x4E803800u : 0x4E807800u);
++      EmitVecBitOp(E, ZipOp, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++      if (VexL) { EmitVecBitOp(E, ZipOp, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VANDPS/PD (54), VANDNPS/PD (55), VORPS/PD (56), VXORPS/PD (57)
++    if (Op >= 0x54u && Op <= 0x57u && VexPp <= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 BitOp = (Op == 0x54u) ? 0x4E201C00u : (Op == 0x55u) ? 0x4E601C00u :
++                      (Op == 0x56u) ? 0x4EA01C00u : 0x6E201C00u;
++      if (Op == 0x55u) {
++        EmitVecBitOp(E, BitOp, JitXmmV(M.Reg), Src2Lo, JitXmmV(VexVvvv));
++        if (VexL) { EmitVecBitOp(E, BitOp, 7u, 5u, 6u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      } else {
++        EmitVecBitOp(E, BitOp, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++        if (VexL) { EmitVecBitOp(E, BitOp, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Scalar & Packed FP Arithmetic: VADD(58), VMUL(59), VSUB(5C), VMIN(5D), VDIV(5E), VMAX(5F)
++    if (Op == 0x58u || Op == 0x59u || Op == 0x5Cu || Op == 0x5Du || Op == 0x5Eu || Op == 0x5Fu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsScalar = (VexPp == 2u || VexPp == 3u);
++      CSM_BOOL IsDouble = (VexPp == 1u || VexPp == 3u);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (IsScalar) {
++        CSM_U32 Src2V = 4u;
++        if (M.Mod == 3u) Src2V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++          if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        CSM_U32 Src1V = JitXmmV(VexVvvv);
++        if (Op == 0x5Du || Op == 0x5Fu) {
++          // Exact x86 MIN/MAX: (A < B ? A : B) or (A > B ? A : B) -> returns B on NaN or -0/+0!
++          EmitVecBitOp(E, IsDouble ? 0x6EE0E400u : 0x6EA0E400u, 0u,
++                       (Op == 0x5Du) ? Src2V : Src1V, (Op == 0x5Du) ? Src1V : Src2V); // FCMGT
++          EmitVecBitOp(E, 0x6E601C00u, 0u, Src1V, Src2V); // BSL V0, Src1V, Src2V
++        } else {
++          CSM_U32 FpW = (Op == 0x58u) ? 0x1E202800u : (Op == 0x59u) ? 0x1E200800u :
++                        (Op == 0x5Cu) ? 0x1E203800u : 0x1E201800u;
++          EmitFpScalarOp(E, IsDouble, FpW, 0u, Src1V, Src2V);
++        }
++        CSM_U32 DstV = JitXmmV(M.Reg);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitInsVecLane0(E, IsDouble, DstV, 0u);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        CSM_U32 Src2Lo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++        CSM_U32 Src1Lo = JitXmmV(VexVvvv), DstLo = JitXmmV(M.Reg);
++        if (Op == 0x5Du || Op == 0x5Fu) {
++          CSM_U32 GtOp = IsDouble ? 0x6EE0E400u : 0x6EA0E400u;
++          EmitVecBitOp(E, GtOp, 0u, (Op == 0x5Du) ? Src2Lo : Src1Lo, (Op == 0x5Du) ? Src1Lo : Src2Lo);
++          EmitVecBitOp(E, 0x6E601C00u, 0u, Src1Lo, Src2Lo);
++          EmitMovVec16B(E, DstLo, 0u);
++          if (VexL) {
++            EmitVecBitOp(E, GtOp, 0u, (Op == 0x5Du) ? 5u : 6u, (Op == 0x5Du) ? 6u : 5u);
++            EmitVecBitOp(E, 0x6E601C00u, 0u, 6u, 5u);
++            EmitStoreYmmHiQ(E, 0u, M.Reg);
++          } else {
++            EmitZeroYmmHi(E, M.Reg);
++          }
++        } else {
++          CSM_U32 VecOp = IsDouble
++              ? ((Op == 0x58u) ? 0x4E60D400u : (Op == 0x59u) ? 0x6E60DC00u :
++                 (Op == 0x5Cu) ? 0x4EE0D400u : 0x6E60FC00u)
++              : ((Op == 0x58u) ? 0x4E20D400u : (Op == 0x59u) ? 0x6E20DC00u :
++                 (Op == 0x5Cu) ? 0x4EA0D400u : 0x6E20FC00u);
++          EmitVecBitOp(E, VecOp, DstLo, Src1Lo, Src2Lo);
++          if (VexL) { EmitVecBitOp(E, VecOp, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++          else      { EmitZeroYmmHi(E, M.Reg); }
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VSQRT (51), VRSQRT (52), VRCP (53)
++    if (Op == 0x51u || ((Op == 0x52u || Op == 0x53u) && (VexPp == 0u || VexPp == 2u))) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsScalar = (VexPp == 2u || VexPp == 3u);
++      CSM_BOOL IsDouble = (VexPp == 1u || VexPp == 3u);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (IsScalar) {
++        CSM_U32 Src2V = 4u;
++        if (M.Mod == 3u) Src2V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++          if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        CSM_U32 ResV = 0u;
++        if (Op == 0x51u) {
++          EmitVecSqrtExact(E, IsDouble, 1u, Src2V); // EmitVecSqrtExact clobbers V0/V2 -> output in V1!
++          ResV = 1u;
++        } else {
++          CSM_U32 DenV = Src2V;
++          if (Op == 0x52u) { EmitVecSqrtExact(E, CSM_FALSE, 3u, Src2V); DenV = 3u; }
++          EmitWord(E, 0x1E2E1000u); // FMOV S0, #1.0
++          EmitFpScalarOp(E, CSM_FALSE, 0x1E201800u, 0u, 0u, DenV);
++        }
++        CSM_U32 DstV = JitXmmV(M.Reg), Src1V = JitXmmV(VexVvvv);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitInsVecLane0(E, IsDouble, DstV, ResV);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        CSM_U32 Src2Lo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        if (Op == 0x51u) {
++          EmitVecSqrtExact(E, IsDouble, JitXmmV(M.Reg), Src2Lo);
++          if (VexL) { EmitVecSqrtExact(E, IsDouble, 7u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++          else      { EmitZeroYmmHi(E, M.Reg); }
++        } else {
++          CSM_U32 Den0 = Src2Lo;
++          if (Op == 0x52u) { EmitVecSqrtExact(E, CSM_FALSE, 3u, Src2Lo); Den0 = 3u; }
++          EmitWord(E, 0x4F03F600u); // FMOV V0.4S, #1.0
++          EmitVecBitOp(E, 0x6E20FC00u, JitXmmV(M.Reg), 0u, Den0);
++          if (VexL) {
++            CSM_U32 Den1 = 5u;
++            if (Op == 0x52u) { EmitVecSqrtExact(E, CSM_FALSE, 3u, 5u); Den1 = 3u; }
++            EmitWord(E, 0x4F03F600u);
++            EmitVecBitOp(E, 0x6E20FC00u, 7u, 0u, Den1);
++            EmitStoreYmmHiQ(E, 7u, M.Reg);
++          } else {
++            EmitZeroYmmHi(E, M.Reg);
++          }
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VUCOMISS/SD, VCOMISS/SD (0F 2E/2F, pp=0/1)
++    if ((Op == 0x2Eu || Op == 0x2Fu) && VexPp <= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsDouble = (VexPp == 1u);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32  SrcV     = 4u;
++      if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++      else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++        if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      }
++      EmitFcmpReg(E, IsDouble, JitXmmV(M.Reg), SrcV);
++      if ((E->LiveFlags & X86_FLAGS_OSZAPC) != 0u) {
++        EmitMrsNzcv(E, A64_X2);
++        EmitMovz(E, CSM_FALSE, A64_X4, (CSM_U16)X86_FLAGS_OSZAPC, 0u);
++        EmitBicReg(E, CSM_TRUE, A64_X23, A64_X23, A64_X4);
++        EmitLsrImm(E, CSM_FALSE, A64_X2, A64_X2, 28u);
++        EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 2u, 1u);
++        EmitLogicReg(E, CSM_FALSE, 1u, CSM_FALSE, A64_X4, A64_X2, A64_X2, A64_SH_LSR, 3u);
++        EmitBfi(E, CSM_TRUE, A64_X23, A64_X4, 0u, 1u);
++        EmitLogicReg(E, CSM_FALSE, 1u, CSM_FALSE, A64_X4, A64_X2, A64_X2, A64_SH_LSR, 2u);
++        EmitBfi(E, CSM_TRUE, A64_X23, A64_X4, 6u, 1u);
++        EmitMarkFlagsClean(E);
++        E->NzcvKind = NZCV_NONE;
++      } else {
++        JitDiscardVirtCc(E);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCMPPS/PD/SS/SD (0F C2 ib, ALL 32 predicates!)
++    if (Op == 0xC2u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8   Imm      = Code[Pos++];
++      CSM_BOOL IsScalar = (VexPp == 2u || VexPp == 3u);
++      CSM_BOOL IsDouble = (VexPp == 1u || VexPp == 3u);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (IsScalar) {
++        CSM_U32 Src2V = 4u;
++        if (M.Mod == 3u) Src2V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++          if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        CSM_U32 Src1V = JitXmmV(VexVvvv), DstV = JitXmmV(M.Reg);
++        EmitVexCmpLane(E, IsDouble, Imm, 1u, Src1V, Src2V);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitInsVecLane0(E, IsDouble, DstV, 1u);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        CSM_U32 Src2Lo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++        EmitVexCmpLane(E, IsDouble, Imm, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++        if (VexL) { EmitVexCmpLane(E, IsDouble, Imm, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCVTSI2SS/SD (0F 2A, pp=2/3)
++    if (Op == 0x2Au && (VexPp == 2u || VexPp == 3u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsDouble = (VexPp == 3u);
++      CSM_BOOL Is64Int  = E->Is64 && VexW;
++      CSM_U32  IntSize  = Is64Int ? 8u : 4u;
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (M.Mod == 3u) EmitLoadGpr(E, A64_X3, M.Rm, IntSize, CSM_TRUE);
++      else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IntSize, CSM_FALSE); EmitHostLoad(E, A64_X3, IntSize); }
++      EmitScvtfGpr(E, Is64Int, IsDouble, 0u, A64_X3);
++      CSM_U32 DstV = JitXmmV(M.Reg), Src1V = JitXmmV(VexVvvv);
++      if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++      EmitInsVecLane0(E, IsDouble, DstV, 0u);
++      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCVTTSS2SI/SD2SI (2C) & VCVTSS2SI/SD2SI (2D)
++    if ((Op == 0x2Cu || Op == 0x2Du) && (VexPp == 2u || VexPp == 3u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsDouble = (VexPp == 3u);
++      CSM_BOOL IsTrunc  = (Op == 0x2Cu);
++      CSM_BOOL Is64Int  = E->Is64 && VexW;
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      if (!IsTrunc) {
++        EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
++        EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++        EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
++      }
++      CSM_U32 SrcV = 0u;
++      if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++      else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++        if (IsDouble) EmitLdrD(E, 0u, A64_X5, 0u); else EmitLdrS(E, 0u, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      }
++      // Bail on NaN or INT_MAX saturation without clobbering live NZCV!
++      JitFlushVirtCc(E);
++      EmitFcmpReg(E, IsDouble, SrcV, SrcV);
++      EmitBailIfCond(E, A64_CC_VS);
++      EmitFcvtToInt(E, Is64Int, IsDouble, IsTrunc, A64_X3, SrcV);
++      EmitAddImm12(E, Is64Int, CSM_TRUE, A64_XZR, A64_X3, 1u, CSM_FALSE);
++      EmitBailIfCond(E, A64_CC_VS);
++      E->NzcvKind = NZCV_NONE;
++      EmitStoreGpr(E, A64_X3, M.Reg, Is64Int ? 8u : 4u, CSM_TRUE);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCVTPS2PD(0), VCVTPD2PS(1), VCVTSS2SD(2), VCVTSD2SS(3) (0F 5A)
++    if (Op == 0x5Au) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 DstV = JitXmmV(M.Reg);
++      if (VexPp == 2u || VexPp == 3u) {
++        CSM_BOOL FromD = (VexPp == 3u);
++        CSM_U32 Src2V = 4u;
++        if (M.Mod == 3u) Src2V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, FromD ? 8u : 4u, CSM_FALSE);
++          if (FromD) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        EmitWord(E, (FromD ? 0x1E624000u : 0x1E22C000u) | ((Src2V & 31u) << 5) | 0u);
++        CSM_U32 Src1V = JitXmmV(VexVvvv);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitInsVecLane0(E, !FromD, DstV, 0u);
++        EmitZeroYmmHi(E, M.Reg);
++      } else if (VexPp == 0u) { // VCVTPS2PD
++        CSM_U32 SrcV = 4u;
++        if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, VexL ? 16u : 8u, CSM_FALSE);
++          if (VexL) EmitLdrQ(E, 4u, A64_X5, 0u); else EmitLdrD(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        if (VexL) {
++          if (SrcV == DstV) { EmitMovVec16B(E, 4u, SrcV); SrcV = 4u; }
++          EmitVecUnaryOp(E, 0x0E617800u, DstV, SrcV); // FCVTL  DstV.2D, SrcV.2S
++          EmitVecUnaryOp(E, 0x4E617800u, 7u,   SrcV); // FCVTL2 V7.2D,   SrcV.4S
++          EmitStoreYmmHiQ(E, 7u, M.Reg);
++        } else {
++          EmitVecUnaryOp(E, 0x0E617800u, DstV, SrcV);
++          EmitZeroYmmHi(E, M.Reg);
++        }
++      } else { // VCVTPD2PS (writes XMM, zeros YmmHi even when L=1!)
++        CSM_U32 SrcLo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        EmitVecUnaryOp(E, 0x0E616800u, DstV, SrcLo); // FCVTN  DstV.2S, SrcLo.2D
++        if (VexL) EmitVecUnaryOp(E, 0x4E616800u, DstV, 5u); // FCVTN2 DstV.4S, V5.2D
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCVTDQ2PS (00 0F 5B), VCVTPS2DQ (66 0F 5B), VCVTTPS2DQ (F3 0F 5B)
++    if (Op == 0x5Bu && VexPp <= 2u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      if (VexPp == 1u) {
++        EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
++        EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++        EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
++      }
++      CSM_U32 SrcLo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexPp == 0u) {
++        EmitVecUnaryOp(E, 0x4E21D800u, JitXmmV(M.Reg), SrcLo); // SCVTF.4S
++        if (VexL) { EmitVecUnaryOp(E, 0x4E21D800u, 7u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      } else {
++        CSM_U32 CvtOp = (VexPp == 2u) ? 0x4EA1B800u : 0x4E21A800u; // FCVTZS.4S / FCVTNS.4S
++        EmitMovz(E, CSM_FALSE, A64_X2, 0x4F00u, 1u); // 2147483648.0f (0x4F000000)
++        EmitDupGpr(E, 4u, 2u, A64_X2);               // V2.4S = 2^31
++        EmitWord(E, 0x4F046403u);                    // MOVI V3.4S, #0x80, LSL #24 (INT32_MIN)
++        // Lane 0
++        EmitVecBitOp(E, 0x6EA0E400u, 0u, 2u, SrcLo); // FCMGT V0.4S, 2^31, SrcLo (true iff < 2^31 & !NaN)
++        EmitVecUnaryOp(E, CvtOp, 1u, SrcLo);         // V1 = FCVT
++        EmitVecBitOp(E, 0x6E601C00u, 0u, 1u, 3u);    // BSL V0, V1, INT32_MIN
++        EmitMovVec16B(E, JitXmmV(M.Reg), 0u);
++        if (VexL) {
++          EmitVecBitOp(E, 0x6EA0E400u, 0u, 2u, 5u);
++          EmitVecUnaryOp(E, CvtOp, 1u, 5u);
++          EmitVecBitOp(E, 0x6E601C00u, 0u, 1u, 3u);
++          EmitStoreYmmHiQ(E, 0u, M.Reg);
++        } else {
++          EmitZeroYmmHi(E, M.Reg);
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VCVTDQ2PD (F3 0F E6), VCVTTPD2DQ (66 0F E6), VCVTPD2DQ (F2 0F E6)
++    if (Op == 0xE6u && VexPp >= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 DstV = JitXmmV(M.Reg);
++      if (VexPp == 2u) { // VCVTDQ2PD
++        CSM_U32 SrcV = 4u;
++        if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, VexL ? 16u : 8u, CSM_FALSE);
++          if (VexL) EmitLdrQ(E, 4u, A64_X5, 0u); else EmitLdrD(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        if (VexL) {
++          if (SrcV == DstV) { EmitMovVec16B(E, 4u, SrcV); SrcV = 4u; }
++          EmitVecUnaryOp(E, 0x0F20A400u, 0u, SrcV);   // SXTL  V0.2D, SrcV.2S
++          EmitVecUnaryOp(E, 0x4E61D800u, DstV, 0u);   // SCVTF DstV.2D, V0.2D
++          EmitVecUnaryOp(E, 0x4F20A400u, 0u, SrcV);   // SXTL2 V0.2D, SrcV.4S
++          EmitVecUnaryOp(E, 0x4E61D800u, 7u, 0u);     // SCVTF V7.2D, V0.2D
++          EmitStoreYmmHiQ(E, 7u, M.Reg);
++        } else {
++          EmitVecUnaryOp(E, 0x0F20A400u, 0u, SrcV);
++          EmitVecUnaryOp(E, 0x4E61D800u, DstV, 0u);
++          EmitZeroYmmHi(E, M.Reg);
++        }
++      } else { // VCVTTPD2DQ (1) / VCVTPD2DQ (3)
++        if (VexPp == 3u) {
++          EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
++          EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++          EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
++        }
++        CSM_U32 SrcLo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        CSM_U32 FrintOp = (VexPp == 1u) ? 0x4EE19800u : 0x4E618800u; // FRINTZ / FRINTN .2D
++        EmitMovz(E, CSM_TRUE, A64_X3, 0x41E0u, 3u); // 2147483648.0
++        EmitDupGpr(E, 8u, 2u, A64_X3);
++        EmitWord(E, 0x4F046401u); // MOVI V1.4S, #0x80, LSL #24 (INT32_MIN)
++        // Low 2 doubles -> V3.2S (zeros upper 64 bits!)
++        EmitVecUnaryOp(E, FrintOp, 0u, SrcLo);
++        EmitVecBitOp(E, 0x6EE0E400u, 3u, 2u, 0u);
++        EmitVecUnaryOp(E, 0x4EE1B800u, 0u, 0u);
++        EmitVecUnaryOp(E, 0x0EA14800u, 0u, 0u);
++        EmitVecUnaryOp(E, 0x0EA12800u, 3u, 3u);
++        EmitWord(E, 0x2E611C03u); // BSL V3.8B, V0.8B, V1.8B (hi64 = 0)
++        if (VexL) {
++          // High 2 doubles -> V7.2S, insert into V3.D[1]!
++          EmitVecUnaryOp(E, FrintOp, 0u, 5u);
++          EmitVecBitOp(E, 0x6EE0E400u, 7u, 2u, 0u);
++          EmitVecUnaryOp(E, 0x4EE1B800u, 0u, 0u);
++          EmitVecUnaryOp(E, 0x0EA14800u, 0u, 0u);
++          EmitVecUnaryOp(E, 0x0EA12800u, 7u, 7u);
++          EmitWord(E, 0x2E611C07u); // BSL V7.8B, V0.8B, V1.8B
++          EmitVecInsD(E, 3u, 1u, 7u, 0u);
++        }
++        EmitMovVec16B(E, DstV, 3u);
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VMOVMSKPS/PD (0F 50) & VPMOVMSKB (66 0F D7) — 128-bit & 256-bit!
++    if ((Op == 0x50u && VexPp <= 1u) || (Op == 0xD7u && VexPp == 1u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || M.Mod != 3u) return JIT_INSN_UNSUP;
++      CSM_U32 SrcLo = JitXmmV(M.Rm);
++      if (VexL) EmitLoadYmmHiQ(E, 5u, M.Rm);
++      if (Op == 0xD7u) {
++        EmitMovImm64(E, A64_X0, 0x8040201008040201ULL);
++        EmitDupGpr(E, 8u, 2u, A64_X0);
++        EmitVecShiftImm(E, 0x4F000400u, 8u, CSM_FALSE, 0u, SrcLo, 7u);
++        EmitVecBitOp(E, 0x4E201C00u, 0u, 0u, 2u);
++        EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++        EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++        EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++        EmitVecUmovH(E, A64_X3, 0u, 0u);
++        if (VexL) {
++          EmitVecShiftImm(E, 0x4F000400u, 8u, CSM_FALSE, 0u, 5u, 7u);
++          EmitVecBitOp(E, 0x4E201C00u, 0u, 0u, 2u);
++          EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++          EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++          EmitVecBitOp(E, 0x4E20BC00u, 0u, 0u, 0u);
++          EmitVecUmovH(E, A64_X2, 0u, 0u);
++          EmitLogicReg(E, CSM_FALSE, 1u, CSM_FALSE, A64_X3, A64_X3, A64_X2, A64_SH_LSL, 16u);
++        }
++      } else if (VexPp == 1u) { // VMOVMSKPD
++        EmitFmovGprFromFp(E, CSM_TRUE, A64_X0, SrcLo);
++        EmitVecUmovD(E, A64_X1, SrcLo, 1u);
++        EmitLsrImm(E, CSM_TRUE, A64_X0, A64_X0, 63u);
++        EmitLsrImm(E, CSM_TRUE, A64_X1, A64_X1, 63u);
++        EmitLogicReg(E, CSM_FALSE, 1u, CSM_FALSE, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 1u);
++        if (VexL) {
++          EmitFmovGprFromFp(E, CSM_TRUE, A64_X0, 5u);
++          EmitVecUmovD(E, A64_X1, 5u, 1u);
++          EmitLsrImm(E, CSM_TRUE, A64_X0, A64_X0, 63u);
++          EmitLsrImm(E, CSM_TRUE, A64_X1, A64_X1, 63u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X0, 2u, 1u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X1, 3u, 1u);
++        }
++      } else { // VMOVMSKPS
++        EmitFmovGprFromFp(E, CSM_TRUE, A64_X0, SrcLo);
++        EmitVecUmovD(E, A64_X1, SrcLo, 1u);
++        EmitUbfx(E, CSM_FALSE, A64_X3, A64_X0, 31u, 1u);
++        EmitLsrImm(E, CSM_TRUE, A64_X0, A64_X0, 63u);
++        EmitBfi(E, CSM_FALSE, A64_X3, A64_X0, 1u, 1u);
++        EmitLsrImm(E, CSM_FALSE, A64_X2, A64_X1, 31u);
++        EmitBfi(E, CSM_FALSE, A64_X3, A64_X2, 2u, 1u);
++        EmitLsrImm(E, CSM_TRUE, A64_X1, A64_X1, 63u);
++        EmitBfi(E, CSM_FALSE, A64_X3, A64_X1, 3u, 1u);
++        if (VexL) {
++          EmitFmovGprFromFp(E, CSM_TRUE, A64_X0, 5u);
++          EmitVecUmovD(E, A64_X1, 5u, 1u);
++          EmitUbfx(E, CSM_FALSE, A64_X2, A64_X0, 31u, 1u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X2, 4u, 1u);
++          EmitLsrImm(E, CSM_TRUE, A64_X0, A64_X0, 63u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X0, 5u, 1u);
++          EmitLsrImm(E, CSM_FALSE, A64_X2, A64_X1, 31u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X2, 6u, 1u);
++          EmitLsrImm(E, CSM_TRUE, A64_X1, A64_X1, 63u);
++          EmitBfi(E, CSM_FALSE, A64_X3, A64_X1, 7u, 1u);
++        }
++      }
++      EmitStoreGpr(E, A64_X3, M.Reg, 4u, CSM_TRUE);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPSHUFD(1)/VPSHUFHW(2)/VPSHUFLW(3) (0F 70 ib)
++    if (Op == 0x70u && VexPp >= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcLo   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      EmitVexPshufLane(E, VexPp, Imm, JitXmmV(M.Reg), SrcLo);
++      if (VexL) { EmitVexPshufLane(E, VexPp, Imm, 7u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VSHUFPS(0)/VSHUFPD(1) (0F C6 ib)
++    if (Op == 0xC6u && VexPp <= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      EmitVexShufFpLane(E, VexPp == 1u, Imm, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++      if (VexL) {
++        EmitVexShufFpLane(E, VexPp == 1u, (VexPp == 1u) ? (CSM_U8)(Imm >> 2) : Imm, 7u, 6u, 5u);
++        EmitStoreYmmHiQ(E, 7u, M.Reg);
++      } else {
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Immediate Packed Integer Shifts: VPSRL/PSRA/PSLL W/D/Q/DQ (66 0F 71/72/73 ib -> Dest = Vvvv!)
++    if ((Op == 0x71u || Op == 0x72u || Op == 0x73u) && VexPp == 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || M.Mod != 3u || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm = Code[Pos++];
++      CSM_U32 Sub = M.Reg & 7u;
++      if (VexL) EmitLoadYmmHiQ(E, 5u, M.Rm);
++      if (!EmitVexImmShiftLane(E, Op, Sub, Imm, JitXmmV(VexVvvv), JitXmmV(M.Rm))) return JIT_INSN_UNSUP;
++      if (VexL) {
++        EmitVexImmShiftLane(E, Op, Sub, Imm, 7u, 5u);
++        EmitStoreYmmHiQ(E, 7u, VexVvvv);
++      } else {
++        EmitZeroYmmHi(E, VexVvvv);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Variable-count Packed Integer Shifts (66 0F D1..D3, E1..E2, F1..F3 — count from XMM/m128!)
++    if (VexPp == 1u && (Op == 0xD1u || Op == 0xD2u || Op == 0xD3u ||
++                        Op == 0xE1u || Op == 0xE2u || Op == 0xF1u || Op == 0xF2u || Op == 0xF3u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 CntV    = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_FALSE, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_BOOL IsRight = (Op < 0xF0u);
++      CSM_BOOL IsArith = (Op == 0xE1u || Op == 0xE2u);
++      CSM_U32  LowNib  = Op & 0x0Fu;
++      CSM_U32  ElemSz  = (LowNib == 1u) ? 2u : (LowNib == 2u) ? 4u : 8u;
++      // Saturate u64 shift count in CntV.D[0] to [0, 64] without touching NZCV!
++      EmitVecUnaryOp(E, 0x2EA14800u, 0u, CntV);
++      EmitVecUnaryOp(E, 0x2E614800u, 0u, 0u);
++      EmitVecUnaryOp(E, 0x2E214800u, 0u, 0u);
++      EmitWord(E, 0x0F02E402u); // MOVI V2.8B, #64
++      EmitVecBitOp(E, 0x2E206C00u, 0u, 0u, 2u);
++      EmitWord(E, 0x0E013C00u); // UMOV W0, V0.B[0]
++      if (IsRight) EmitSubReg(E, CSM_TRUE, CSM_FALSE, A64_X0, A64_XZR, A64_X0, A64_SH_LSL, 0u);
++      EmitDupGpr(E, ElemSz, 0u, A64_X0);
++      CSM_U32 ShBase = IsArith ? ((LowNib == 1u) ? 0x4E604400u : 0x4EA04400u)
++                               : ((LowNib == 1u) ? 0x6E604400u : (LowNib == 2u) ? 0x6EA04400u : 0x6EE04400u);
++      EmitVecBitOp(E, ShBase, JitXmmV(M.Reg), JitXmmV(VexVvvv), 0u);
++      if (VexL) { EmitVecBitOp(E, ShBase, 7u, 6u, 0u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VHADD / VHSUB / VADDSUB (0F 7C/7D/D0, pp=1[PD] / 3[PS])
++    if ((Op == 0x7Cu || Op == 0x7Du || Op == 0xD0u) && (VexPp == 1u || VexPp == 3u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL IsDouble = (VexPp == 1u);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32  Src2Lo   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 Pairs[2][3] = {
++        { JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo },
++        { 7u, 6u, 5u }
++      };
++      for (CSM_U32 L = 0u; L < (VexL ? 2u : 1u); L++) {
++        CSM_U32 D = Pairs[L][0], A = Pairs[L][1], B = Pairs[L][2];
++        if (Op == 0x7Cu) {
++          EmitVecBitOp(E, IsDouble ? 0x6E60D400u : 0x6E20D400u, D, A, B);
++        } else if (Op == 0x7Du) {
++          EmitVecBitOp(E, IsDouble ? 0x4EC01800u : 0x4E801800u, 0u, A, B);
++          EmitVecBitOp(E, IsDouble ? 0x4EC05800u : 0x4E805800u, 2u, A, B);
++          EmitVecBitOp(E, IsDouble ? 0x4EE0D400u : 0x4EA0D400u, D, 0u, 2u);
++        } else {
++          EmitVecBitOp(E, IsDouble ? 0x4EE0D400u : 0x4EA0D400u, 0u, A, B);
++          EmitVecBitOp(E, IsDouble ? 0x4E60D400u : 0x4E20D400u, 2u, A, B);
++          if (IsDouble) { EmitVecInsD(E, 0u, 1u, 2u, 1u); EmitMovVec16B(E, D, 0u); }
++          else          { EmitWord(E, 0x6F07E603u); EmitVecBitOp(E, 0x6E601C00u, 3u, 2u, 0u); EmitMovVec16B(E, D, 3u); }
++        }
++      }
++      if (VexL) EmitStoreYmmHiQ(E, 7u, M.Reg);
++      else      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPINSRW(C4) / VPEXTRW(C5) (66, L=0)
++    if ((Op == 0xC4u || Op == 0xC5u) && VexPp == 1u && !VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen ||
++          (Op == 0xC5u && M.Mod != 3u)) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      if (Op == 0xC4u) {
++        if (M.Mod == 3u) EmitLoadGpr(E, A64_X3, M.Rm, 4u, CSM_TRUE);
++        else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 2u, CSM_FALSE); EmitHostLoad(E, A64_X3, 2u); }
++        CSM_U32 DstV = JitXmmV(M.Reg), Src1V = JitXmmV(VexVvvv);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitVecInsGprH(E, DstV, (CSM_U32)(Imm & 7u), A64_X3);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        EmitVecUmovH(E, A64_X3, JitXmmV(M.Rm), (CSM_U32)(Imm & 7u));
++        EmitStoreGpr(E, A64_X3, M.Reg, 4u, CSM_TRUE);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // All Packed Integer Binary Ops (66 0F: 128-bit AVX & 256-bit AVX2!)
++    if (VexPp == 1u &&
++        ((Op >= 0x60u && Op <= 0x6Du) || (Op >= 0x74u && Op <= 0x76u) ||
++         Op == 0xD4u || Op == 0xD5u || Op == 0xD8u || Op == 0xD9u || Op == 0xDAu ||
++         Op == 0xDBu || Op == 0xDCu || Op == 0xDDu || Op == 0xDEu || Op == 0xDFu ||
++         Op == 0xE0u || Op == 0xE3u || Op == 0xE4u || Op == 0xE5u || Op == 0xE8u ||
++         Op == 0xE9u || Op == 0xEAu || Op == 0xEBu || Op == 0xECu || Op == 0xEDu ||
++         Op == 0xEEu || Op == 0xEFu || Op == 0xF4u || Op == 0xF5u || Op == 0xF6u ||
++         (Op >= 0xF8u && Op <= 0xFEu))) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      EmitVexPackedIntLane(E, Op, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++      if (VexL) {
++        EmitVexPackedIntLane(E, Op, 7u, 6u, 5u);
++        EmitStoreYmmHiQ(E, 7u, M.Reg);
++      } else {
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    return JIT_INSN_UNSUP;
++  }
++
++  // =========================================================================
++  // 4. VEX Map 2 (66 0F 38 xx)
++  // =========================================================================
++  if (VexMap == 2u && VexPp == 1u) {
++    // ALL 30 FMA3 opcodes (96..9F = 132, A6..AF = 213, B6..BF = 231, W0=PS/SS, W1=PD/SD, L0/L1!)
++    if ((Op >= 0x96u && Op <= 0x9Fu) || (Op >= 0xA6u && Op <= 0xAFu) || (Op >= 0xB6u && Op <= 0xBFu)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U8   Lo       = Op & 0x0Fu;
++      CSM_U8   Hi       = (Op >> 4) & 0x0Fu;
++      CSM_BOOL IsScalar = (Lo == 9u || Lo == 0xBu || Lo == 0xDu || Lo == 0xFu);
++      CSM_BOOL IsDouble = VexW;
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++
++      if (IsScalar) {
++        CSM_U32 Op3V = 4u;
++        if (M.Mod == 3u) Op3V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++          if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        CSM_U32 Op1V = JitXmmV(M.Reg), Op2V = JitXmmV(VexVvvv);
++        CSM_U32 Va = (Hi == 9u) ? Op1V : Op2V;
++        CSM_U32 Vb = (Hi == 0xAu) ? Op1V : Op3V;
++        CSM_U32 Vc = (Hi == 9u) ? Op2V : ((Hi == 0xAu) ? Op3V : Op1V);
++        // Scalar ARM64 FMA: FMADD(a*b+c), FNMSUB(a*b-c), FMSUB(-a*b+c), FNMADD(-a*b-c)!
++        CSM_U32 ScBase = (Lo == 9u)   ? 0x1F000000u : // FMADD  (+a*b + c)
++                         (Lo == 0xBu) ? 0x1F208000u : // FNMSUB (+a*b - c)
++                         (Lo == 0xDu) ? 0x1F008000u : // FMSUB  (-a*b + c)
++                                        0x1F200000u;  // FNMADD (-a*b - c)
++        EmitWord(E, ScBase | (IsDouble ? (1u << 22) : 0u) |
++                    ((Vb & 31u) << 16) | ((Vc & 31u) << 10) | ((Va & 31u) << 5) | 0u);
++        if (Op1V != Op2V) EmitMovVec16B(E, Op1V, Op2V);
++        EmitInsVecLane0(E, IsDouble, Op1V, 0u);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        CSM_U32 Op3Lo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        CSM_U32 Op1Lo = JitXmmV(M.Reg), Op2Lo = JitXmmV(VexVvvv);
++        if (VexL) {
++          // Load Op2Hi -> V6, Op1Hi -> V7 BEFORE lane 0!
++          EmitLoadYmmHiQ(E, 6u, VexVvvv);
++          EmitLoadYmmHiQ(E, 7u, M.Reg);
++        }
++        CSM_U32 A0 = (Hi == 9u) ? Op1Lo : Op2Lo;
++        CSM_U32 B0 = (Hi == 0xAu) ? Op1Lo : Op3Lo;
++        CSM_U32 C0 = (Hi == 9u) ? Op2Lo : ((Hi == 0xAu) ? Op3Lo : Op1Lo);
++        EmitVexFma3PackedLane(E, IsDouble, Lo, Op1Lo, A0, B0, C0);
++        if (VexL) {
++          CSM_U32 A1 = (Hi == 9u) ? 7u : 6u;
++          CSM_U32 B1 = (Hi == 0xAu) ? 7u : 5u;
++          CSM_U32 C1 = (Hi == 9u) ? 6u : ((Hi == 0xAu) ? 5u : 7u);
++          EmitVexFma3PackedLane(E, IsDouble, Lo, 7u, A1, B1, C1);
++          EmitStoreYmmHiQ(E, 7u, M.Reg);
++        } else {
++          EmitZeroYmmHi(E, M.Reg);
++        }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // F16C: VCVTPH2PS (66 0F 38 13) -> native ARM64 FCVTL / FCVTL2 (1-2 insns!)
++    if (Op == 0x13u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcV = 4u, DstV = JitXmmV(M.Reg);
++      if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++      else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, VexL ? 16u : 8u, CSM_FALSE);
++        if (VexL) EmitLdrQ(E, 4u, A64_X5, 0u); else EmitLdrD(E, 4u, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      }
++      if (VexL) {
++        if (SrcV == DstV) { EmitMovVec16B(E, 4u, SrcV); SrcV = 4u; }
++        EmitVecUnaryOp(E, 0x0E217800u, DstV, SrcV); // FCVTL  DstV.4S, SrcV.4H
++        EmitVecUnaryOp(E, 0x4E217800u, 7u,   SrcV); // FCVTL2 V7.4S,   SrcV.8H
++        EmitStoreYmmHiQ(E, 7u, M.Reg);
++      } else {
++        EmitVecUnaryOp(E, 0x0E217800u, DstV, SrcV);
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // Broadcasts: VBROADCASTSS(18), VBROADCASTSD(19), VBROADCASTF128(1A),
++    //             VPBROADCASTD(58), VPBROADCASTQ(59), VBROADCASTI128(5A),
++    //             VPBROADCASTB(78), VPBROADCASTW(79)
++    if (Op == 0x18u || Op == 0x19u || Op == 0x1Au ||
++        Op == 0x58u || Op == 0x59u || Op == 0x5Au || Op == 0x78u || Op == 0x79u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 DstV    = JitXmmV(M.Reg);
++      if (Op == 0x1Au || Op == 0x5Au) {
++        if (!VexL || M.Mod == 3u) return JIT_INSN_UNSUP;
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 16u, CSM_FALSE);
++        EmitLdrQ(E, DstV, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++        EmitStoreYmmHiQ(E, DstV, M.Reg);
++      } else {
++        if (Op == 0x19u && !VexL) return JIT_INSN_UNSUP;
++        CSM_U32 ElemSz = (Op == 0x78u) ? 1u : (Op == 0x79u) ? 2u :
++                         (Op == 0x18u || Op == 0x58u) ? 4u : 8u;
++        if (M.Mod == 3u) {
++          CSM_U32 SrcV = JitXmmV(M.Rm);
++          CSM_U32 DupW = (ElemSz == 1u) ? 0x4E010400u : (ElemSz == 2u) ? 0x4E020400u :
++                         (ElemSz == 4u) ? 0x4E040400u : 0x4E080400u;
++          EmitVecUnaryOp(E, DupW, DstV, SrcV);
++        } else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, ElemSz, CSM_FALSE);
++          EmitHostLoad(E, A64_X3, ElemSz);
++          EmitDupGpr(E, ElemSz, DstV, A64_X3);
++        }
++        if (VexL) EmitStoreYmmHiQ(E, DstV, M.Reg);
++        else      EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPERMPS (16) / VPERMD (36) — 256-bit cross-lane 8x32 permute via 2-register TBL!
++    if ((Op == 0x16u || Op == 0x36u) && VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      // Put Src in consecutive {V4.16B, V5.16B} for ARM64 2-table TBL!
++      if (M.Mod == 3u) {
++        EmitMovVec16B(E, 4u, JitXmmV(M.Rm));
++        EmitLoadYmmHiQ(E, 5u, M.Rm);
++      } else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 32u, CSM_FALSE);
++        EmitLdpQOff(E, 4u, 5u, A64_X5, 0);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      }
++      EmitLoadYmmHiQ(E, 6u, VexVvvv); // IdxHi -> V6
++      EmitMovz(E, CSM_FALSE, A64_X2, 0x0101u, 0u);
++      EmitMovk(E, CSM_FALSE, A64_X2, 0x0101u, 1u);
++      EmitDupGpr(E, 4u, 2u, A64_X2);  // V2.4S = 0x01010101
++      EmitMovz(E, CSM_FALSE, A64_X3, 0x0100u, 0u);
++      EmitMovk(E, CSM_FALSE, A64_X3, 0x0302u, 1u);
++      EmitDupGpr(E, 4u, 3u, A64_X3);  // V3.4S = 0x03020100
++      // Lane 0 (IdxLo = JitXmmV(VexVvvv) -> DstLo = JitXmmV(M.Reg))
++      EmitWord(E, 0x4F0004E1u);                                 // MOVI V1.4S, #7
++      EmitVecBitOp(E, 0x4E201C00u, 0u, JitXmmV(VexVvvv), 1u);   // AND  V0, IdxLo, #7
++      EmitVecShiftImm(E, 0x4F005400u, 32u, CSM_TRUE, 0u, 0u, 2u); // SHL V0.4S, #2
++      EmitVecBitOp(E, 0x4EA09C00u, 0u, 0u, 2u);                 // MUL  V0.4S, V0.4S, 0x01010101
++      EmitVecBitOp(E, 0x4E208400u, 0u, 0u, 3u);                 // ADD  V0.16B, V0.16B, 0x03020100
++      EmitWord(E, 0x4E002080u | (0u << 16) | (JitXmmV(M.Reg) & 31u)); // TBL DstLo, {V4,V5}, V0
++      // Lane 1 (IdxHi = V6 -> V7 -> YmmHi[M.Reg])
++      EmitVecBitOp(E, 0x4E201C00u, 0u, 6u, 1u);
++      EmitVecShiftImm(E, 0x4F005400u, 32u, CSM_TRUE, 0u, 0u, 2u);
++      EmitVecBitOp(E, 0x4EA09C00u, 0u, 0u, 2u);
++      EmitVecBitOp(E, 0x4E208400u, 0u, 0u, 3u);
++      EmitWord(E, 0x4E002087u | (0u << 16));                    // TBL V7, {V4,V5}, V0
++      EmitStoreYmmHiQ(E, 7u, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPMOVSX* (20..25) & VPMOVZX* (30..35) — 128-bit & 256-bit!
++    if ((Op >= 0x20u && Op <= 0x25u) || (Op >= 0x30u && Op <= 0x35u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_BOOL ZeroExt = (Op >= 0x30u);
++      CSM_U32  Sub     = Op & 0x0Fu;
++      CSM_U32  MemSz   = (Sub == 0u || Sub == 3u || Sub == 5u) ? 8u : ((Sub == 1u || Sub == 4u) ? 4u : 2u);
++      if (VexL) MemSz *= 2u;
++      CSM_U64  NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32  SrcV    = 4u;
++      if (M.Mod == 3u) SrcV = JitXmmV(M.Rm);
++      else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, MemSz, CSM_FALSE);
++        if (MemSz == 16u)     EmitLdrQ(E, 4u, A64_X5, 0u);
++        else if (MemSz == 8u) EmitLdrD(E, 4u, A64_X5, 0u);
++        else if (MemSz == 4u) EmitLdrS(E, 4u, A64_X5, 0u);
++        else                  EmitLdrHVec(E, 4u, A64_X5, 0u);
++        if (!E->TsoActive) EmitDmbIshLd(E);
++      }
++      CSM_U32 DstV = JitXmmV(M.Reg);
++      if (VexL && SrcV == DstV) { EmitMovVec16B(E, 4u, SrcV); SrcV = 4u; }
++      CSM_U32 Base = ZeroExt ? 0x2F00A400u : 0x0F00A400u; // USHLL/SSHLL #0
++      for (CSM_U32 L = 0u; L < (VexL ? 2u : 1u); L++) {
++        CSM_U32 InV = SrcV;
++        if (L == 1u) {
++          // Shift second half of input down into V0 low lanes
++          CSM_U32 HalfBytes = (Sub == 0u || Sub == 3u || Sub == 5u) ? 8u : ((Sub == 1u || Sub == 4u) ? 4u : 2u);
++          EmitVecExt16B(E, 0u, SrcV, SrcV, HalfBytes);
++          InV = 0u;
++        }
++        CSM_U32 OutV = (L == 0u) ? DstV : 7u;
++        if (Sub == 0u) {
++          EmitWord(E, Base | (0x08u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++        } else if (Sub == 1u) {
++          EmitWord(E, Base | (0x08u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++          EmitWord(E, Base | (0x10u << 16) | ((OutV & 31u) << 5) | (OutV & 31u));
++        } else if (Sub == 2u) {
++          EmitWord(E, Base | (0x08u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++          EmitWord(E, Base | (0x10u << 16) | ((OutV & 31u) << 5) | (OutV & 31u));
++          EmitWord(E, Base | (0x20u << 16) | ((OutV & 31u) << 5) | (OutV & 31u));
++        } else if (Sub == 3u) {
++          EmitWord(E, Base | (0x10u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++        } else if (Sub == 4u) {
++          EmitWord(E, Base | (0x10u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++          EmitWord(E, Base | (0x20u << 16) | ((OutV & 31u) << 5) | (OutV & 31u));
++        } else {
++          EmitWord(E, Base | (0x20u << 16) | ((InV & 31u) << 5) | (OutV & 31u));
++        }
++      }
++      if (VexL) EmitStoreYmmHiQ(E, 7u, M.Reg);
++      else      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VMOVNTDQA (2A)
++    if (Op == 0x2Au) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || M.Mod == 3u) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Bytes   = VexL ? 32u : 16u;
++      EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, Bytes, CSM_FALSE);
++      EmitBailIfUnaligned(E, A64_X5, Bytes);
++      if (VexL) { EmitLdpQOff(E, JitXmmV(M.Reg), 7u, A64_X5, 0); if (!E->TsoActive) EmitDmbIshLd(E); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitLdrQ(E, JitXmmV(M.Reg), A64_X5, 0u); if (!E->TsoActive) EmitDmbIshLd(E); EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // AVX2 Variable Per-Lane Shifts: VPSRLVD/Q(45), VPSRAVD(46), VPSLLVD/Q(47)
++    if (Op == 0x45u || Op == 0x46u || Op == 0x47u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      EmitVexVarShiftLane(E, Op, VexW, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++      if (VexL) { EmitVexVarShiftLane(E, Op, VexW, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPTEST (17), VTESTPS (0E), VTESTPD (0F) — 128-bit & 256-bit!
++    if (Op == 0x17u || Op == 0x0Eu || Op == 0x0Fu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if ((E->LiveFlags & X86_FLAGS_OSZAPC) != 0u) {
++        CSM_U32 Src1Lo = JitXmmV(M.Reg);
++        if (VexL) EmitLoadYmmHiQ(E, 6u, M.Reg);
++        EmitMovz(E, CSM_FALSE, A64_X2, (CSM_U16)X86_FLAGS_OSZAPC, 0u);
++        EmitBicReg(E, CSM_TRUE, A64_X23, A64_X23, A64_X2);
++        // V0 = (A & B), V1 = (~A & B) (OR'd across both halves if VexL!)
++        EmitVecBitOp(E, 0x4E201C00u, 0u, Src1Lo, Src2Lo);
++        EmitVecBitOp(E, 0x4E601C00u, 1u, Src2Lo, Src1Lo);
++        if (VexL) {
++          EmitVecBitOp(E, 0x4E201C00u, 2u, 6u, 5u);
++          EmitVecBitOp(E, 0x4EA01C00u, 0u, 0u, 2u);
++          EmitVecBitOp(E, 0x4E601C00u, 2u, 5u, 6u);
++          EmitVecBitOp(E, 0x4EA01C00u, 1u, 1u, 2u);
++        }
++        if (Op == 0x0Eu) {        // VTESTPS: mask sign bits of .4S (0x80000000)
++          EmitWord(E, 0x4F046402u); // MOVI V2.4S, #0x80, LSL #24
++          EmitVecBitOp(E, 0x4E201C00u, 0u, 0u, 2u);
++          EmitVecBitOp(E, 0x4E201C00u, 1u, 1u, 2u);
++        } else if (Op == 0x0Fu) { // VTESTPD: mask sign bits of .2D (0x8000000000000000)
++          EmitMovz(E, CSM_TRUE, A64_X2, 0x8000u, 3u);
++          EmitDupGpr(E, 8u, 2u, A64_X2);
++          EmitVecBitOp(E, 0x4E201C00u, 0u, 0u, 2u);
++          EmitVecBitOp(E, 0x4E201C00u, 1u, 1u, 2u);
++        }
++        EmitWord(E, 0x6EB0A800u); // UMAXV S0, V0.4S
++        EmitFmovGprFromFp(E, CSM_FALSE, A64_X2, 0u);
++        EmitCmpImm12(E, CSM_FALSE, A64_X2, 0u);
++        EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
++        EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 6u, 1u); // ZF
++        EmitWord(E, 0x6EB0A821u); // UMAXV S1, V1.4S
++        EmitFmovGprFromFp(E, CSM_FALSE, A64_X2, 1u);
++        EmitCmpImm12(E, CSM_FALSE, A64_X2, 0u);
++        EmitCset(E, CSM_FALSE, A64_X2, A64_CC_EQ);
++        EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 0u, 1u); // CF
++        EmitMarkFlagsClean(E);
++        E->NzcvKind = NZCV_NONE;
++      } else {
++        JitDiscardVirtCc(E);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VEX-AES (DB..DF, L=0)
++    if (Op >= 0xDBu && Op <= 0xDFu && !VexL && E->Ctx != NULL && E->Ctx->FeatAes >= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2V   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_FALSE, CSM_FALSE);
++      EmitAesOp128(E, Op, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2V);
++      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // General hot 0F 38 in-lane ops (VPSHUFB, VPMADDUBSW, VPABS*, VPMULDQ, VPCMPEQQ, VPACKUSDW, VPCMPGTQ, VPMIN/MAX*, VPMULLD)
++    if (Op == 0x00u || Op == 0x04u || (Op >= 0x1Cu && Op <= 0x1Eu) ||
++        Op == 0x28u || Op == 0x29u || Op == 0x2Bu || (Op >= 0x37u && Op <= 0x40u)) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M)) return JIT_INSN_UNSUP;
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      EmitVex0F38Lane(E, Op, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo);
++      if (VexL) { EmitVex0F38Lane(E, Op, 7u, 6u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++      else      { EmitZeroYmmHi(E, M.Reg); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    return JIT_INSN_UNSUP;
++  }
++
++  // =========================================================================
++  // 5. VEX Map 3 (66 0F 3A xx imm8)
++  // =========================================================================
++  if (VexMap == 3u && VexPp == 1u) {
++    // VPERMQ(00) / VPERMPD(01) (W=1, L=1)
++    if ((Op == 0x00u || Op == 0x01u) && VexL && VexW) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcLo   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, CSM_FALSE);
++      CSM_U32 DstLo   = JitXmmV(M.Reg);
++      if (SrcLo == DstLo) { EmitMovVec16B(E, 4u, SrcLo); SrcLo = 4u; }
++      for (CSM_U32 i = 0u; i < 4u; i++) {
++        CSM_U32 Sel  = (Imm >> (2u * i)) & 3u;
++        CSM_U32 SV   = (Sel < 2u) ? SrcLo : 5u;
++        CSM_U32 SIdx = Sel & 1u;
++        EmitVecInsD(E, (i < 2u) ? DstLo : 7u, i & 1u, SV, SIdx);
++      }
++      EmitStoreYmmHiQ(E, 7u, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPERMILPS(04) / VPERMILPD(05) imm8
++    if (Op == 0x04u || Op == 0x05u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcLo   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (Op == 0x04u) {
++        EmitVexPshufLane(E, 1u, Imm, JitXmmV(M.Reg), SrcLo);
++        if (VexL) { EmitVexPshufLane(E, 1u, Imm, 7u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      } else {
++        EmitVexShufFpLane(E, CSM_TRUE, Imm, JitXmmV(M.Reg), SrcLo, SrcLo);
++        if (VexL) { EmitVexShufFpLane(E, CSM_TRUE, (CSM_U8)(Imm >> 2), 7u, 5u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPERM2F128(06) / VPERM2I128(46) (L=1)
++    if ((Op == 0x06u || Op == 0x46u) && VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, CSM_FALSE);
++      EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 Src1Lo  = JitXmmV(VexVvvv);
++      CSM_U32 DstLo   = JitXmmV(M.Reg);
++      // Copy Src1Lo / Src2Lo to V0 / V1 if needed so writing DstLo never clobbers Lane 1's source!
++      if (Src1Lo == DstLo) { EmitMovVec16B(E, 0u, Src1Lo); Src1Lo = 0u; }
++      if (Src2Lo == DstLo) { EmitMovVec16B(E, 1u, Src2Lo); Src2Lo = 1u; }
++      CSM_U32 SrcTbl[4] = { Src1Lo, 6u, Src2Lo, 5u };
++      CSM_U8 C0 = Imm & 0x0Fu, C1 = (Imm >> 4) & 0x0Fu;
++      if (C0 & 8u) EmitVecZero16B(E, DstLo); else EmitMovVec16B(E, DstLo, SrcTbl[C0 & 3u]);
++      if (C1 & 8u) EmitVecZero16B(E, 7u);    else EmitMovVec16B(E, 7u,    SrcTbl[C1 & 3u]);
++      EmitStoreYmmHiQ(E, 7u, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VINSERTF128(18) / VINSERTI128(38) (L=1)
++    if ((Op == 0x18u || Op == 0x38u) && VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2V   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_FALSE, CSM_FALSE);
++      if ((Imm & 1u) == 0u) {
++        EmitLoadYmmHiQ(E, 7u, VexVvvv);
++        EmitMovVec16B(E, JitXmmV(M.Reg), Src2V);
++        EmitStoreYmmHiQ(E, 7u, M.Reg);
++      } else {
++        if (Src2V == JitXmmV(M.Reg)) { EmitMovVec16B(E, 4u, Src2V); Src2V = 4u; }
++        if (M.Reg != VexVvvv) EmitMovVec16B(E, JitXmmV(M.Reg), JitXmmV(VexVvvv));
++        EmitStoreYmmHiQ(E, Src2V, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VEXTRACTF128(19) / VEXTRACTI128(39) (L=1)
++    if ((Op == 0x19u || Op == 0x39u) && VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 SrcV;
++      if ((Imm & 1u) != 0u) { EmitLoadYmmHiQ(E, 0u, M.Reg); SrcV = 0u; }
++      else                  { SrcV = JitXmmV(M.Reg); }
++      if (M.Mod == 3u) {
++        EmitMovVec16B(E, JitXmmV(M.Rm), SrcV);
++        EmitZeroYmmHi(E, M.Rm);
++      } else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, 16u, CSM_TRUE);
++        if (!E->TsoActive) EmitDmbIshSt(E);
++        EmitStrQ(E, SrcV, A64_X5, 0u);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // F16C: VCVTPS2PH (66 0F 3A 1D imm8) -> native ARM64 FCVTN/FCVTN2 when RN-even (Rc==0)!
++    if (Op == 0x1Du) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8 Imm = Code[Pos++];
++      // Only fast-path RN-even (imm[2:0] == 0, or imm[2]==1 && MXCSR.RC==0)
++      if ((Imm & 4u) != 0u) {
++        EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
++        EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++        EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
++      } else if ((Imm & 3u) != 0u) {
++        return JIT_INSN_UNSUP;
++      }
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      EmitVecUnaryOp(E, 0x0E216800u, 0u, JitXmmV(M.Reg)); // FCVTN V0.4H, SrcLo.4S (zeros hi 64!)
++      if (VexL) {
++        EmitLoadYmmHiQ(E, 5u, M.Reg);
++        EmitVecUnaryOp(E, 0x4E216800u, 0u, 5u);           // FCVTN2 V0.8H, SrcHi.4S
++      }
++      if (M.Mod == 3u) {
++        EmitMovVec16B(E, JitXmmV(M.Rm), 0u);
++        EmitZeroYmmHi(E, M.Rm);
++      } else {
++        EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, VexL ? 16u : 8u, CSM_TRUE);
++        if (!E->TsoActive) EmitDmbIshSt(E);
++        if (VexL) EmitStrQ(E, 0u, A64_X5, 0u); else EmitStrD(E, 0u, A64_X5, 0u);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPBLENDD(02), VBLENDPS(0C), VBLENDPD(0D), VPBLENDW(0E)
++    if (Op == 0x02u || Op == 0x0Cu || Op == 0x0Du || Op == 0x0Eu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 DstLo = JitXmmV(M.Reg), Src1Lo = JitXmmV(VexVvvv);
++      if (Src2Lo == DstLo) { EmitMovVec16B(E, 4u, Src2Lo); Src2Lo = 4u; }
++      if (DstLo != Src1Lo) EmitMovVec16B(E, DstLo, Src1Lo);
++      if (VexL) EmitMovVec16B(E, 7u, 6u);
++      if (Op == 0x02u || Op == 0x0Cu) {
++        for (CSM_U32 i = 0u; i < 4u; i++) if (Imm & (1u << i)) EmitVecInsS(E, DstLo, i, Src2Lo, i);
++        if (VexL) for (CSM_U32 i = 0u; i < 4u; i++) if (Imm & (1u << (i + 4u))) EmitVecInsS(E, 7u, i, 5u, i);
++      } else if (Op == 0x0Du) {
++        for (CSM_U32 i = 0u; i < 2u; i++) if (Imm & (1u << i)) EmitVecInsD(E, DstLo, i, Src2Lo, i);
++        if (VexL) for (CSM_U32 i = 0u; i < 2u; i++) if (Imm & (1u << (i + 2u))) EmitVecInsD(E, 7u, i, 5u, i);
++      } else {
++        for (CSM_U32 i = 0u; i < 8u; i++) if (Imm & (1u << i)) EmitVecInsH(E, DstLo, i, Src2Lo, i);
++        if (VexL) for (CSM_U32 i = 0u; i < 8u; i++) if (Imm & (1u << i)) EmitVecInsH(E, 7u, i, 5u, i);
++      }
++      if (VexL) EmitStoreYmmHiQ(E, 7u, M.Reg);
++      else      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPALIGNR (0F)
++    if (Op == 0x0Fu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 Pairs[2][3] = { { JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2Lo }, { 7u, 6u, 5u } };
++      for (CSM_U32 L = 0u; L < (VexL ? 2u : 1u); L++) {
++        CSM_U32 D = Pairs[L][0], A = Pairs[L][1], B = Pairs[L][2];
++        if (Imm >= 32u)     EmitVecZero16B(E, D);
++        else if (Imm == 0u) EmitMovVec16B(E, D, B);
++        else if (Imm == 16u) EmitMovVec16B(E, D, A);
++        else if (Imm < 16u) EmitVecExt16B(E, D, B, A, (CSM_U32)Imm);
++        else { EmitVecZero16B(E, 0u); EmitVecExt16B(E, D, A, 0u, (CSM_U32)(Imm - 16u)); }
++      }
++      if (VexL) EmitStoreYmmHiQ(E, 7u, M.Reg);
++      else      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VBLENDVPS(4A), VBLENDVPD(4B), VPBLENDVB(4C) — mask reg = imm8[7:4]!
++    if (Op == 0x4Au || Op == 0x4Bu || Op == 0x4Cu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U32 MaskReg = (CSM_U32)((Imm >> 4) & (E->Is64 ? 15u : 7u));
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2Lo  = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++      if (VexL) EmitLoadYmmHiQ(E, 6u, VexVvvv);
++      CSM_U32 SshrOp = (Op == 0x4Cu) ? 0x4F090400u : ((Op == 0x4Au) ? 0x4F210400u : 0x4F410400u); // SSHR .16B #7 / .4S #31 / .2D #63
++      EmitVecUnaryOp(E, SshrOp, 2u, JitXmmV(MaskReg));
++      EmitVecBitOp(E, 0x6E601C00u, 2u, Src2Lo, JitXmmV(VexVvvv)); // BSL V2, Src2, Src1
++      EmitMovVec16B(E, JitXmmV(M.Reg), 2u);
++      if (VexL) {
++        EmitLoadYmmHiQ(E, 3u, MaskReg);
++        EmitVecUnaryOp(E, SshrOp, 2u, 3u);
++        EmitVecBitOp(E, 0x6E601C00u, 2u, 5u, 6u);
++        EmitStoreYmmHiQ(E, 2u, M.Reg);
++      } else {
++        EmitZeroYmmHi(E, M.Reg);
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VROUNDPS/PD/SS/SD (08..0B)
++    if (Op >= 0x08u && Op <= 0x0Bu) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8   Imm      = Code[Pos++];
++      CSM_BOOL IsScalar = (Op == 0x0Au || Op == 0x0Bu);
++      CSM_BOOL IsDouble = (Op == 0x09u || Op == 0x0Bu);
++      CSM_U64  NextRip  = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32  Rc       = (Imm & 4u) ? 0u : (CSM_U32)(Imm & 3u);
++      if ((Imm & 4u) != 0u) {
++        EmitLdrW(E, A64_X2, A64_X19, (CSM_U32)CSM_OFFSETOF(CSM_CPU_STATE, Mxcsr));
++        EmitUbfx(E, CSM_FALSE, A64_X2, A64_X2, 13u, 2u);
++        EmitBailIfNonZero(E, CSM_FALSE, A64_X2);
++      }
++      static const CSM_U32 kFrintVecS[4] = { 0x4E218800u, 0x4E219800u, 0x4EA18800u, 0x4EA19800u };
++      static const CSM_U32 kFrintVecD[4] = { 0x4E618800u, 0x4E619800u, 0x4EE18800u, 0x4EE19800u };
++      static const CSM_U32 kFrintScS[4]  = { 0x1E244000u, 0x1E254000u, 0x1E24C000u, 0x1E25C000u };
++      static const CSM_U32 kFrintScD[4]  = { 0x1E644000u, 0x1E654000u, 0x1E64C000u, 0x1E65C000u };
++      if (IsScalar) {
++        CSM_U32 Src2V = 4u;
++        if (M.Mod == 3u) Src2V = JitXmmV(M.Rm);
++        else {
++          EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, IsDouble ? 8u : 4u, CSM_FALSE);
++          if (IsDouble) EmitLdrD(E, 4u, A64_X5, 0u); else EmitLdrS(E, 4u, A64_X5, 0u);
++          if (!E->TsoActive) EmitDmbIshLd(E);
++        }
++        EmitVecUnaryOp(E, IsDouble ? kFrintScD[Rc] : kFrintScS[Rc], 0u, Src2V);
++        CSM_U32 DstV = JitXmmV(M.Reg), Src1V = JitXmmV(VexVvvv);
++        if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++        EmitInsVecLane0(E, IsDouble, DstV, 0u);
++        EmitZeroYmmHi(E, M.Reg);
++      } else {
++        CSM_U32 SrcLo = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, VexL, CSM_FALSE);
++        CSM_U32 OpW   = IsDouble ? kFrintVecD[Rc] : kFrintVecS[Rc];
++        EmitVecUnaryOp(E, OpW, JitXmmV(M.Reg), SrcLo);
++        if (VexL) { EmitVecUnaryOp(E, OpW, 7u, 5u); EmitStoreYmmHiQ(E, 7u, M.Reg); }
++        else      { EmitZeroYmmHi(E, M.Reg); }
++      }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPEXTRB(14), VPEXTRW(15), VPEXTRD/Q(16), VEXTRACTPS(17) (L=0)
++    if (Op >= 0x14u && Op <= 0x17u && !VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U32 ElemSz  = (Op == 0x14u) ? 1u : (Op == 0x15u) ? 2u : ((Op == 0x16u && E->Is64 && VexW) ? 8u : 4u);
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Lane    = (CSM_U32)Imm & ((16u / ElemSz) - 1u);
++      CSM_U32 Imm5    = (ElemSz == 1u) ? ((Lane << 1) | 1u) : (ElemSz == 2u) ? ((Lane << 2) | 2u) :
++                        (ElemSz == 4u) ? ((Lane << 3) | 4u) : ((Lane << 4) | 8u);
++      EmitWord(E, ((ElemSz == 8u) ? 0x4E003C00u : 0x0E003C00u) | (Imm5 << 16) | ((JitXmmV(M.Reg) & 31u) << 5) | A64_X3);
++      if (M.Mod == 3u) EmitStoreGpr(E, A64_X3, M.Rm, (ElemSz == 8u) ? 8u : 4u, CSM_TRUE);
++      else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, ElemSz, CSM_TRUE); EmitHostStore(E, A64_X3, ElemSz); }
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPINSRB(20), VPINSRD/Q(22) (L=0)
++    if ((Op == 0x20u || Op == 0x22u) && !VexL) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U32 ElemSz  = (Op == 0x20u) ? 1u : ((E->Is64 && VexW) ? 8u : 4u);
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      if (M.Mod == 3u) EmitLoadGpr(E, A64_X3, M.Rm, (ElemSz == 1u) ? 4u : ElemSz, CSM_TRUE);
++      else { EmitCalcEaTlb(E, &M, AddrSize, NextRip, SegPrefix, ElemSz, CSM_FALSE); EmitHostLoad(E, A64_X3, ElemSz); }
++      CSM_U32 DstV = JitXmmV(M.Reg), Src1V = JitXmmV(VexVvvv);
++      if (DstV != Src1V) EmitMovVec16B(E, DstV, Src1V);
++      CSM_U32 Lane = (CSM_U32)Imm & ((16u / ElemSz) - 1u);
++      CSM_U32 Imm5 = (ElemSz == 1u) ? ((Lane << 1) | 1u) : (ElemSz == 4u) ? ((Lane << 3) | 4u) : ((Lane << 4) | 8u);
++      EmitWord(E, 0x4E001C00u | (Imm5 << 16) | (A64_X3 << 5) | (DstV & 31u));
++      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VPCLMULQDQ (44, L=0)
++    if (Op == 0x44u && !VexL && E->Ctx != NULL && E->Ctx->FeatAes >= 2u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2V   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_FALSE, CSM_FALSE);
++      EmitPclmulqdq128(E, JitXmmV(M.Reg), JitXmmV(VexVvvv), Src2V, Imm);
++      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++
++    // VAESKEYGENASSIST (DF, L=0)
++    if (Op == 0xDFu && !VexL && E->Ctx != NULL && E->Ctx->FeatAes >= 1u) {
++      X86_MODRM M;
++      if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, VexRex, &M) || Pos >= MaxLen) return JIT_INSN_UNSUP;
++      CSM_U8  Imm     = Code[Pos++];
++      CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++      CSM_U32 Src2V   = EmitVexLoadSrc2(E, &M, AddrSize, NextRip, SegPrefix, CSM_FALSE, CSM_FALSE);
++      EmitAesKeygenAssist128(E, JitXmmV(M.Reg), Src2V, Imm);
++      EmitZeroYmmHi(E, M.Reg);
++      *InsnLenOut = Pos;
++      return JIT_INSN_CONT;
++    }
++  }
++
++  return JIT_INSN_UNSUP;
++}
+-- 
+2.54.0 (Apple Git-157)
+

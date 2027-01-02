@@ -1,0 +1,670 @@
+From 01ca28940284acee72d36d73c134cee47a16538c Mon Sep 17 00:00:00 2001
+From: Khoi Hoang <hoang115@purdue.edu>
+Date: Sat, 2 Jan 2027 11:16:01 +0700
+Subject: [PATCH] AuroraCsm: add AES-NI, PCLMULQDQ, and SHA-NI interpreter +
+ native ARMv8 Crypto JIT
+
+Signed-off-by: Khoi Hoang <hoang115@purdue.edu>
+---
+ AuroraCsmJitA64.c | 237 +++++++++++++++++++++++++++++++++++++-
+ AuroraCsmMmu.c    |   7 +-
+ AuroraCsmSseFpu.c | 283 +++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 521 insertions(+), 6 deletions(-)
+
+diff --git a/AuroraCsmJitA64.c b/AuroraCsmJitA64.c
+index 676a700..c119480 100644
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -372,6 +372,9 @@ struct CSM_JIT_CTX {
+   CSM_U32       FeatFlagM;      // 0=none, 1=FlagM, 2=FlagM2 (CFINV/SETF/XAFLAG)
+   CSM_U32       FeatLse;        // >=2 => FEAT_LSE atomics (CAS/LDADD/SWP)
+   CSM_U32       FeatAfp;        // >=1 => FEAT_AFP (FPCR.AH | FPCR.NEP for x86 SSE/FP)
++  CSM_U32       FeatAes;        // >=1 => FEAT_AES; >=2 => FEAT_AES + FEAT_PMULL
++  CSM_U32       FeatSha1;       // >=1 => FEAT_SHA1
++  CSM_U32       FeatSha2;       // >=1 => FEAT_SHA256
+   CSM_U32       TscCntvctScale; // Non-zero iff CNTVCT_EL0 * Scale matches CsmReadRawTsc epoch
+   CSM_BOOL      FpcrModified;
+   CSM_U64       SavedFpcr;
+@@ -1196,6 +1199,112 @@ static inline void EmitVecZero16B(JIT_EMIT *E, CSM_U32 Vd) {
+   EmitWord(E, 0x4F00E400u | (Vd & 31u)); // MOVI Vd.16B, #0
+ }
+ 
++// ---------------------------------------------------------------------------
++// ARMv8 Crypto (AES / PMULL / SHA-1 / SHA-256) JIT Emitters (V0..V4 scratch, NZCV-clean!)
++// ---------------------------------------------------------------------------
++
++// Reverse 4x32-bit lanes of a 128-bit vector: [w0,w1,w2,w3] <-> [w3,w2,w1,w0]
++static inline void EmitVecRev4S(JIT_EMIT *E, CSM_U32 Vd, CSM_U32 Vn) {
++  EmitVecUnaryOp(E, 0x4EA00800u, Vd, Vn);  // REV64 Vd.4S, Vn.4S
++  EmitVecExt16B(E, Vd, Vd, Vd, 8u);        // EXT   Vd.16B, Vd.16B, Vd.16B, #8
++}
++
++// AESENC(0xDC), AESENCLAST(0xDD), AESDEC(0xDE), AESDECLAST(0xDF), AESIMC(0xDB).
++// Safe for any aliasing among DstV, StateV, KeyV (uses V1/V2 scratch).
++static void EmitAesOp128(JIT_EMIT *E, CSM_U8 Op3, CSM_U32 DstV, CSM_U32 StateV, CSM_U32 KeyV) {
++  if (Op3 == 0xDBu) {
++    EmitVecUnaryOp(E, 0x4E287800u, DstV, KeyV); // AESIMC DstV.16B, SrcV.16B
++    return;
++  }
++  CSM_U32 KV = KeyV;
++  if (KV == DstV) {
++    EmitMovVec16B(E, 1u, KV);
++    KV = 1u;
++  }
++  if (StateV != DstV) {
++    EmitMovVec16B(E, DstV, StateV);
++  }
++  EmitVecZero16B(E, 2u);
++  if (Op3 == 0xDCu || Op3 == 0xDDu) {
++    EmitVecUnaryOp(E, 0x4E284800u, DstV, 2u);   // AESE  DstV.16B, V2.16B (fuses with AESMC!)
++    if (Op3 == 0xDCu) {
++      EmitVecUnaryOp(E, 0x4E286800u, DstV, DstV); // AESMC DstV.16B, DstV.16B
++    }
++  } else {
++    EmitVecUnaryOp(E, 0x4E285800u, DstV, 2u);   // AESD  DstV.16B, V2.16B (fuses with AESIMC!)
++    if (Op3 == 0xDEu) {
++      EmitVecUnaryOp(E, 0x4E287800u, DstV, DstV); // AESIMC DstV.16B, DstV.16B
++    }
++  }
++  EmitVecBitOp(E, 0x6E201C00u, DstV, DstV, KV); // EOR DstV.16B, DstV.16B, KV.16B
++}
++
++// AESKEYGENASSIST: uses AESE(Src, 0) + 1 TBL un-ShiftRows/RotWord + RCON XOR (zero memory loads!)
++static void EmitAesKeygenAssist128(JIT_EMIT *E, CSM_U32 DstV, CSM_U32 SrcV, CSM_U8 Rcon) {
++  EmitMovVec16B(E, 0u, SrcV);
++  EmitVecZero16B(E, 2u);
++  EmitVecUnaryOp(E, 0x4E284800u, 0u, 2u);       // AESE V0.16B, V2.16B (SubBytes + ShiftRows)
++  // Pick [SubWord(X1), RotWord(SubWord(X1)), SubWord(X3), RotWord(SubWord(X3))] directly from V0!
++  EmitMovImm64(E, A64_X2, 0x040B0E010B0E0104ULL);
++  EmitMovImm64(E, A64_X3, 0x0C0306090306090CULL);
++  EmitFmovFpFromGpr(E, CSM_TRUE, 2u, A64_X2);
++  EmitWord(E, 0x4E181C00u | (A64_X3 << 5) | 2u); // INS V2.D[1], X3
++  EmitWord(E, 0x4E020000u | (0u << 5) | (DstV & 31u)); // TBL DstV.16B, {V0.16B}, V2.16B
++  if (Rcon != 0u) {
++    EmitMovz(E, CSM_TRUE, A64_X2, (CSM_U16)Rcon, 2u);       // X2 = (u64)Rcon << 32
++    EmitWord(E, 0x4E080C00u | (A64_X2 << 5) | 2u);          // DUP V2.2D, X2
++    EmitVecBitOp(E, 0x6E201C00u, DstV, DstV, 2u);           // EOR DstV.16B, DstV.16B, V2.16B
++  }
++}
++
++// PCLMULQDQ (128-bit): native ARMv8 FEAT_PMULL (1-2 instructions!)
++static void EmitPclmulqdq128(JIT_EMIT *E, CSM_U32 DstV, CSM_U32 SrcA, CSM_U32 SrcB, CSM_U8 Imm) {
++  CSM_BOOL HiA = (Imm & 0x01u) != 0u;
++  CSM_BOOL HiB = (Imm & 0x10u) != 0u;
++  if (!HiA && !HiB) {
++    EmitVecBitOp(E, 0x0EE0E000u, DstV, SrcA, SrcB); // PMULL  DstV.1Q, SrcA.1D, SrcB.1D
++  } else if (HiA && HiB) {
++    EmitVecBitOp(E, 0x4EE0E000u, DstV, SrcA, SrcB); // PMULL2 DstV.1Q, SrcA.2D, SrcB.2D
++  } else if (HiA) {
++    EmitVecExt16B(E, 0u, SrcA, SrcA, 8u);
++    EmitVecBitOp(E, 0x0EE0E000u, DstV, 0u, SrcB);   // PMULL  DstV.1Q, V0.1D, SrcB.1D
++  } else {
++    EmitVecExt16B(E, 0u, SrcB, SrcB, 8u);
++    EmitVecBitOp(E, 0x0EE0E000u, DstV, SrcA, 0u);   // PMULL  DstV.1Q, SrcA.1D, V0.1D
++  }
++}
++
++// SHA1RNDS4: native ARMv8 FEAT_SHA1 (SHA1C/P/M)
++static void EmitSha1Rnds4(JIT_EMIT *E, CSM_U32 DstV, CSM_U32 SrcV, CSM_U8 Imm) {
++  static const CSM_U32 kSha1K[4]  = { 0x5A827999u, 0x6ED9EBA1u, 0x8F1BBCDCu, 0xCA62C1D6u };
++  static const CSM_U32 kSha1Op[4] = { 0x5E000000u, 0x5E001000u, 0x5E002000u, 0x5E001000u };
++  CSM_U32 Func = Imm & 3u;
++  EmitVecRev4S(E, 0u, DstV);
++  EmitVecRev4S(E, 2u, SrcV);
++  EmitMovz(E, CSM_FALSE, A64_X2, (CSM_U16)(kSha1K[Func] & 0xFFFFu), 0u);
++  EmitMovk(E, CSM_FALSE, A64_X2, (CSM_U16)(kSha1K[Func] >> 16), 1u);
++  EmitWord(E, 0x4E040C00u | (A64_X2 << 5) | 3u);          // DUP  V3.4S, W2
++  EmitVecBitOp(E, 0x4EA08400u, 2u, 2u, 3u);               // ADD  V2.4S, V2.4S, V3.4S
++  EmitWord(E, 0x1E2703E3u);                               // FMOV S3, WZR (E0 = 0)
++  EmitWord(E, kSha1Op[Func] | (2u << 16) | (3u << 5) | 0u); // SHA1C/P/M Q0, S3, V2.4S
++  EmitVecRev4S(E, DstV, 0u);
++}
++
++// SHA256RNDS2: native ARMv8 FEAT_SHA256 (SHA256H + SHA256H2; reads 2-round results from lanes 2..3!)
++static void EmitSha256Rnds2(JIT_EMIT *E, CSM_U32 DstV, CSM_U32 SrcV) {
++  EmitVecUnaryOp(E, 0x4EA00800u, 0u, SrcV);     // REV64 V0.4S, SrcV.4S  ([E0,F0,A0,B0])
++  EmitVecUnaryOp(E, 0x4EA00800u, 2u, DstV);     // REV64 V2.4S, DstV.4S  ([G0,H0,C0,D0])
++  EmitVecBitOp(E, 0x4EC07800u, 3u, 0u, 2u);     // ZIP2  V3.2D, V0.2D, V2.2D ([A0,B0,C0,D0])
++  EmitVecBitOp(E, 0x4EC03800u, 2u, 0u, 2u);     // ZIP1  V2.2D, V0.2D, V2.2D ([E0,F0,G0,H0])
++  EmitMovVec16B(E, 0u, 3u);                     // V0 = [A0,B0,C0,D0]
++  EmitWord(E, 0x1E604204u);                     // FMOV  D4, D16 (XMM0 low 64 bits: [WK0,WK1,0,0])
++  EmitWord(E, 0x5E044040u);                     // SHA256H  Q0, Q2, V4.4S -> [A4,A3,A2,B2]
++  EmitWord(E, 0x5E045062u);                     // SHA256H2 Q2, Q3, V4.4S -> [E4,E3,E2,F2]
++  EmitVecUnaryOp(E, 0x4EA00800u, 0u, 0u);       // REV64 V0.4S, V0.4S -> [..., B2, A2]
++  EmitVecUnaryOp(E, 0x4EA00800u, 2u, 2u);       // REV64 V2.4S, V2.4S -> [..., F2, E2]
++  EmitVecBitOp(E, 0x4EC07800u, DstV, 2u, 0u);   // ZIP2  DstV.2D, V2.2D, V0.2D -> [F2,E2,B2,A2]
++}
++
+ // Immediate element shift: Width in {8, 16, 32, 64}, Shift in [1, Width - 1] (or Width for SSHR)
+ static inline void EmitVecShiftImm(JIT_EMIT *E, CSM_U32 BaseWord, CSM_U32 Width,
+                                    CSM_BOOL IsLeft, CSM_U32 Vd, CSM_U32 Vn, CSM_U32 Shift) {
+@@ -4607,6 +4716,21 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+             return JIT_INSN_CONT;
+           }
+ 
++          // 66 0F 38 DB..DF : AES-NI (AESIMC, AESENC, AESENCLAST, AESDEC, AESDECLAST)
++          if (Op3 >= 0xDBu && Op3 <= 0xDFu && E->Ctx != NULL && E->Ctx->FeatAes >= 1u) {
++            Pos++;
++            X86_MODRM M;
++            if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
++              return JIT_INSN_UNSUP;
++            }
++            CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++            CSM_U32 DstV    = JitXmmV(M.Reg);
++            CSM_U32 SrcV    = EmitLoadXmmSrc128(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, 1u);
++            EmitAesOp128(E, Op3, DstV, DstV, SrcV);
++            *InsnLenOut = Pos;
++            return JIT_INSN_CONT;
++          }
++
+           // 66 0F 38 17 : PTEST xmm, xmm/m128
+           if (Op3 == 0x17u) {
+             Pos++;
+@@ -4639,7 +4763,65 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+             *InsnLenOut = Pos;
+             return JIT_INSN_CONT;
+           }
++        } else if (Op3 >= 0xC8u && Op3 <= 0xCDu && E->Ctx != NULL) {
++          // NP 0F 38 C8..CD : SHA-NI (SHA1NEXTE/MSG1/MSG2, SHA256RNDS2/MSG1/MSG2)
++          CSM_BOOL HaveHw = (Op3 == 0xC8u || Op3 == 0xC9u) ||
++                            (Op3 == 0xCAu && E->Ctx->FeatSha1 >= 1u) ||
++                            (Op3 >= 0xCBu && E->Ctx->FeatSha2 >= 1u);
++          if (HaveHw) {
++            Pos++;
++            X86_MODRM M;
++            if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M)) {
++              return JIT_INSN_UNSUP;
++            }
++            CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++            CSM_U32 DstV    = JitXmmV(M.Reg);
++            CSM_U32 SrcV    = EmitLoadXmmSrc128(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, 1u);
++            if (Op3 == 0xC8u) { // SHA1NEXTE
++              EmitWord(E, 0x0E1C3C00u | ((DstV & 31u) << 5) | A64_X2); // UMOV W2, DstV.S[3]
++              EmitWord(E, 0x13820842u);                                // ROR  W2, W2, #2 (ROL32 #30)
++              EmitWord(E, 0x0E1C3C00u | ((SrcV & 31u) << 5) | A64_X3); // UMOV W3, SrcV.S[3]
++              EmitAddReg(E, CSM_FALSE, CSM_FALSE, A64_X2, A64_X2, A64_X3, A64_SH_LSL, 0u);
++              if (DstV != SrcV) EmitMovVec16B(E, DstV, SrcV);
++              EmitWord(E, 0x4E1C1C00u | (A64_X2 << 5) | (DstV & 31u)); // INS  DstV.S[3], W2
++            } else if (Op3 == 0xC9u) { // SHA1MSG1
++              EmitVecExt16B(E, 0u, SrcV, DstV, 8u);
++              EmitVecBitOp(E, 0x6E201C00u, DstV, DstV, 0u);
++            } else if (Op3 == 0xCAu) { // SHA1MSG2 (ARMv8 SHA1SU1)
++              EmitVecRev4S(E, 0u, DstV);
++              EmitVecRev4S(E, 2u, SrcV);
++              EmitVecUnaryOp(E, 0x5E281800u, 0u, 2u); // SHA1SU1 V0.4S, V2.4S
++              EmitVecRev4S(E, DstV, 0u);
++            } else if (Op3 == 0xCBu) { // SHA256RNDS2 (implicit XMM0 in V16)
++              EmitSha256Rnds2(E, DstV, SrcV);
++            } else if (Op3 == 0xCCu) { // SHA256MSG1 (ARMv8 SHA256SU0)
++              EmitVecUnaryOp(E, 0x5E282800u, DstV, SrcV);
++            } else { // 0xCD: SHA256MSG2 (ARMv8 SHA256SU1 with Vn=0, Vm=[0,0,W14,W15])
++              EmitVecZero16B(E, 0u);
++              EmitVecBitOp(E, 0x4EC07800u, 2u, 0u, SrcV); // ZIP2 V2.2D, V0.2D, SrcV.2D
++              EmitVecBitOp(E, 0x5E006000u, DstV, 0u, 2u); // SHA256SU1 DstV.4S, V0.4S, V2.4S
++            }
++            *InsnLenOut = Pos;
++            return JIT_INSN_CONT;
++          }
++        }
++      }
++
++      // NP 0F 3A CC : SHA1RNDS4 xmm, xmm/m128, imm8
++      if (Op2 == 0x3Au && !Has66 && RepPrefix == 0u && Pos < MaxLen &&
++          Code[Pos] == 0xCCu && E->Ctx != NULL && E->Ctx->FeatSha1 >= 1u) {
++        Pos++;
++        X86_MODRM M;
++        if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || Pos >= MaxLen) {
++          return JIT_INSN_UNSUP;
+         }
++        CSM_U8  Imm     = Code[Pos++];
++        CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++        CSM_U32 DstV    = JitXmmV(M.Reg);
++        CSM_U32 SrcV    = EmitLoadXmmSrc128(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, 1u);
++        EmitSha1Rnds4(E, DstV, SrcV, Imm);
++        *InsnLenOut = Pos;
++        return JIT_INSN_CONT;
+       }
+ 
+       // 66 0F 3A xx : SSE4.1 (PINSRB/D/Q, PEXTRB/W/D/Q, EXTRACTPS, ROUNDPS/PD/SS/SD, BLENDPS/PD/W, PALIGNR)
+@@ -4798,6 +4980,38 @@ static JIT_INSN_STATUS JitTranslateOne(JIT_EMIT *E, const CSM_U8 *Code, CSM_U32
+           return JIT_INSN_CONT;
+         }
+ 
++        // 66 0F 3A 44 : PCLMULQDQ xmm, xmm/m128, imm8
++        if (Op3 == 0x44u && E->Ctx != NULL && E->Ctx->FeatAes >= 2u) {
++          Pos++;
++          X86_MODRM M;
++          if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || Pos >= MaxLen) {
++            return JIT_INSN_UNSUP;
++          }
++          CSM_U8  Imm     = Code[Pos++];
++          CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++          CSM_U32 DstV    = JitXmmV(M.Reg);
++          CSM_U32 SrcV    = EmitLoadXmmSrc128(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, 1u);
++          EmitPclmulqdq128(E, DstV, DstV, SrcV, Imm);
++          *InsnLenOut = Pos;
++          return JIT_INSN_CONT;
++        }
++
++        // 66 0F 3A DF : AESKEYGENASSIST xmm, xmm/m128, imm8
++        if (Op3 == 0xDFu && E->Ctx != NULL && E->Ctx->FeatAes >= 1u) {
++          Pos++;
++          X86_MODRM M;
++          if (!DecodeModRm(Code, MaxLen, &Pos, E->Is64, Rex, &M) || Pos >= MaxLen) {
++            return JIT_INSN_UNSUP;
++          }
++          CSM_U8  Imm     = Code[Pos++];
++          CSM_U64 NextRip = MaskRip(E->Is64, CurRip + Pos);
++          CSM_U32 DstV    = JitXmmV(M.Reg);
++          CSM_U32 SrcV    = EmitLoadXmmSrc128(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE, 1u);
++          EmitAesKeygenAssist128(E, DstV, SrcV, Imm);
++          *InsnLenOut = Pos;
++          return JIT_INSN_CONT;
++        }
++
+         // 66 0F 3A 63 : PCMPISTRI xmm, xmm/m128, imm8 (SSE4.2 ALL 4 AggModes 8/16-bit!)
+         if (Op3 == 0x63u) {
+           Pos++;
+@@ -9214,8 +9428,10 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+               Wr = X86_FLAGS_OSZAPC;
+               Ok = CSM_TRUE;
+             } else if (Op3 == 0x00u ||
++                       (!Has66 && Op3 >= 0xC8u && Op3 <= 0xCDu) ||
+                        (Has66 && ((Op3 >= 0x20u && Op3 <= 0x25u) || (Op3 >= 0x30u && Op3 <= 0x35u) ||
+                                   (Op3 >= 0x37u && Op3 <= 0x40u) ||
++                                  (Op3 >= 0xDBu && Op3 <= 0xDFu) ||
+                                   Op3 == 0x10u || Op3 == 0x14u || Op3 == 0x15u ||
+                                   Op3 == 0x1Cu || Op3 == 0x1Du || Op3 == 0x1Eu ||
+                                   Op3 == 0x28u || Op3 == 0x29u || Op3 == 0x2Au || Op3 == 0x2Bu))) {
+@@ -9223,11 +9439,18 @@ static CSM_U32 JitPrescanFlagLiveness(const JIT_EMIT *E, const CSM_U8 *Code, CSM
+               Ok = CSM_TRUE;
+             }
+           }
++        } else if (Op2 == 0x3Au && !Has66 && Rep == 0u && Pos < MaxLen && C[Pos] == 0xCCu) {
++          Pos++;
++          if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Pos < MaxLen) {
++            Pos++;
++            if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
++            Ok = CSM_TRUE;
++          }
+         } else if (Op2 == 0x3Au && Has66 && Rep == 0u && Pos < MaxLen) {
+           CSM_U8 Op3 = C[Pos++];
+           if ((Op3 >= 0x08u && Op3 <= 0x0Fu) ||
+               (Op3 >= 0x14u && Op3 <= 0x17u) ||
+-              Op3 == 0x20u || Op3 == 0x22u) {
++              Op3 == 0x20u || Op3 == 0x22u || Op3 == 0x44u || Op3 == 0xDFu) {
+             if (DecodeModRm(C, MaxLen, &Pos, Is64, Rex, &Mod) && Pos < MaxLen) {
+               Pos++;
+               if (Mod.Mod != 3u) Rd = X86_FLAGS_OSZAPC;
+@@ -10718,6 +10941,9 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+     __asm__ volatile ("mrs %0, id_aa64mmfr1_el1" : "=r"(Mmfr1));
+     Ctx->FeatFlagM = (CSM_U32)((Isar0 >> 52) & 0xFu);
+     Ctx->FeatLse   = (CSM_U32)((Isar0 >> 20) & 0xFu);
++    Ctx->FeatAes   = (CSM_U32)((Isar0 >> 4)  & 0xFu);
++    Ctx->FeatSha1  = (CSM_U32)((Isar0 >> 8)  & 0xFu);
++    Ctx->FeatSha2  = (CSM_U32)((Isar0 >> 12) & 0xFu);
+     Ctx->FeatAfp   = (CSM_U32)((Mmfr1 >> 44) & 0xFu);
+     if (Ctx->FeatAfp >= 1u) {
+       __asm__ volatile ("mrs %0, fpcr" : "=r"(Fpcr));
+@@ -10728,11 +10954,16 @@ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheByt
+       __asm__ volatile ("msr fpcr, %0\n\tisb" : : "r"(Fpcr));
+     }
+     if (VcpuId == 0u) {
+-      CsmLogMsg(M, "[CSM-JIT] AArch64 Rosetta-Accel: TSO=%u FlagM=%u AFP=%u LSE=%u FPCR=0x%lx\n",
++      CsmLogMsg(M, "[CSM-JIT] AArch64 Rosetta-Accel: TSO=%u FlagM=%u AFP=%u LSE=%u AES=%u SHA1=%u SHA2=%u FPCR=0x%lx\n",
+                 M->Cpu.TsoActive ? 1u : 0u, Ctx->FeatFlagM, Ctx->FeatAfp, Ctx->FeatLse,
+-                Ctx->FpcrModified ? Fpcr : 0ULL);
++                Ctx->FeatAes, Ctx->FeatSha1, Ctx->FeatSha2, Ctx->FpcrModified ? Fpcr : 0ULL);
+     }
+   }
++#elif defined(__APPLE__) && defined(__aarch64__)
++  // Apple Silicon macOS user-space always supports ARMv8 AES+PMULL+SHA1+SHA256
++  Ctx->FeatAes  = 2u;
++  Ctx->FeatSha1 = 1u;
++  Ctx->FeatSha2 = 2u;
+ #endif
+ 
+   Ctx->LastSmcGlobalRingSeq = __atomic_load_n(&M->SmcGlobalGen, __ATOMIC_ACQUIRE);
+diff --git a/AuroraCsmMmu.c b/AuroraCsmMmu.c
+index 6e10608..86254df 100644
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -4290,8 +4290,9 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+       A = CSM_CPUID_SIGNATURE;
+       // Initial APIC ID | Max addressable logical IDs (power of 2 >= N) | CLFLUSH=64B (8*8) | Brand=0
+       B = (Lapic->Id & 0xFF000000u) | ((MaxIds & 0xFFu) << 16) | (8u << 8);
+-      // ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), POPCNT(23) -- x86-64-v2 (Win11 24H2!)
+-      C = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
++      // ECX: SSE3(0), PCLMULQDQ(1), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), POPCNT(23), AES(25)
++      C = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) |
++          (1u << 19) | (1u << 20) | (1u << 23) | (1u << 25);
+       // EDX: FPU(0)..SSE2(26), plus HTT(28) when NumVcpus > 1 so OS reads EBX[23:16]!
+       D = (1u << 0)  | (1u << 1)  | (1u << 2)  | (1u << 3)  |
+           (1u << 4)  | (1u << 5)  | (1u << 6)  | (1u << 7)  |
+@@ -4341,6 +4342,8 @@ void CsmCpuid(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,
+ 
+     case 0x00000007u:
+       if (SubLeaf == 0u) {
++        // EBX[29]: SHA-NI
++        B = (1u << 29);
+         // EDX[29]: IA32_ARCH_CAPABILITIES MSR present (exposes RDCL_NO/MDS_NO/SSB_NO/TAA_NO)
+         D = (1u << 29);
+       }
+diff --git a/AuroraCsmSseFpu.c b/AuroraCsmSseFpu.c
+index 5124e10..c81a0bd 100644
+--- a/AuroraCsmSseFpu.c
++++ b/AuroraCsmSseFpu.c
+@@ -2140,7 +2140,206 @@ static CSM_BOOL SseExecPackedInt(CSM_MACHINE *M, CSM_U8 Pfx, CSM_U8 Op2,
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// 3-Byte Opcodes: 0F 38 xx (SSSE3 / SSE4.1) & 0F 3A xx (SSSE3 / SSE4.1 imm8)
++// AES-NI, PCLMULQDQ, and SHA-NI Reference Helpers (Intel SDM Vol. 2A/2B)
++// ---------------------------------------------------------------------------
++
++static const CSM_U8 kAesSbox[256] = {
++  0x63u,0x7Cu,0x77u,0x7Bu,0xF2u,0x6Bu,0x6Fu,0xC5u,0x30u,0x01u,0x67u,0x2Bu,0xFEu,0xD7u,0xABu,0x76u,
++  0xCAu,0x82u,0xC9u,0x7Du,0xFAu,0x59u,0x47u,0xF0u,0xADu,0xD4u,0xA2u,0xAFu,0x9Cu,0xA4u,0x72u,0xC0u,
++  0xB7u,0xFDu,0x93u,0x26u,0x36u,0x3Fu,0xF7u,0xCCu,0x34u,0xA5u,0xE5u,0xF1u,0x71u,0xD8u,0x31u,0x15u,
++  0x04u,0xC7u,0x23u,0xC3u,0x18u,0x96u,0x05u,0x9Au,0x07u,0x12u,0x80u,0xE2u,0xEBu,0x27u,0xB2u,0x75u,
++  0x09u,0x83u,0x2Cu,0x1Au,0x1Bu,0x6Eu,0x5Au,0xA0u,0x52u,0x3Bu,0xD6u,0xB3u,0x29u,0xE3u,0x2Fu,0x84u,
++  0x53u,0xD1u,0x00u,0xEDu,0x20u,0xFCu,0xB1u,0x5Bu,0x6Au,0xCBu,0xBEu,0x39u,0x4Au,0x4Cu,0x58u,0xCFu,
++  0xD0u,0xEFu,0xAAu,0xFBu,0x43u,0x4Du,0x33u,0x85u,0x45u,0xF9u,0x02u,0x7Fu,0x50u,0x3Cu,0x9Fu,0xA8u,
++  0x51u,0xA3u,0x40u,0x8Fu,0x92u,0x9Du,0x38u,0xF5u,0xBCu,0xB6u,0xDAu,0x21u,0x10u,0xFFu,0xF3u,0xD2u,
++  0xCDu,0x0Cu,0x13u,0xECu,0x5Fu,0x97u,0x44u,0x17u,0xC4u,0xA7u,0x7Eu,0x3Du,0x64u,0x5Du,0x19u,0x73u,
++  0x60u,0x81u,0x4Fu,0xDCu,0x22u,0x2Au,0x90u,0x88u,0x46u,0xEEu,0xB8u,0x14u,0xDEu,0x5Eu,0x0Bu,0xDBu,
++  0xE0u,0x32u,0x3Au,0x0Au,0x49u,0x06u,0x24u,0x5Cu,0xC2u,0xD3u,0xACu,0x62u,0x91u,0x95u,0xE4u,0x79u,
++  0xE7u,0xC8u,0x37u,0x6Du,0x8Du,0xD5u,0x4Eu,0xA9u,0x6Cu,0x56u,0xF4u,0xEAu,0x65u,0x7Au,0xAEu,0x08u,
++  0xBAu,0x78u,0x25u,0x2Eu,0x1Cu,0xA6u,0xB4u,0xC6u,0xE8u,0xDDu,0x74u,0x1Fu,0x4Bu,0xBDu,0x8Bu,0x8Au,
++  0x70u,0x3Eu,0xB5u,0x66u,0x48u,0x03u,0xF6u,0x0Eu,0x61u,0x35u,0x57u,0xB9u,0x86u,0xC1u,0x1Du,0x9Eu,
++  0xE1u,0xF8u,0x98u,0x11u,0x69u,0xD9u,0x8Eu,0x94u,0x9Bu,0x1Eu,0x87u,0xE9u,0xCEu,0x55u,0x28u,0xDFu,
++  0x8Cu,0xA1u,0x89u,0x0Du,0xBFu,0xE6u,0x42u,0x68u,0x41u,0x99u,0x2Du,0x0Fu,0xB0u,0x54u,0xBBu,0x16u
++};
++
++static const CSM_U8 kAesInvSbox[256] = {
++  0x52u,0x09u,0x6Au,0xD5u,0x30u,0x36u,0xA5u,0x38u,0xBFu,0x40u,0xA3u,0x9Eu,0x81u,0xF3u,0xD7u,0xFBu,
++  0x7Cu,0xE3u,0x39u,0x82u,0x9Bu,0x2Fu,0xFFu,0x87u,0x34u,0x8Eu,0x43u,0x44u,0xC4u,0xDEu,0xE9u,0xCBu,
++  0x54u,0x7Bu,0x94u,0x32u,0xA6u,0xC2u,0x23u,0x3Du,0xEEu,0x4Cu,0x95u,0x0Bu,0x42u,0xFAu,0xC3u,0x4Eu,
++  0x08u,0x2Eu,0xA1u,0x66u,0x28u,0xD9u,0x24u,0xB2u,0x76u,0x5Bu,0xA2u,0x49u,0x6Du,0x8Bu,0xD1u,0x25u,
++  0x72u,0xF8u,0xF6u,0x64u,0x86u,0x68u,0x98u,0x16u,0xD4u,0xA4u,0x5Cu,0xCCu,0x5Du,0x65u,0xB6u,0x92u,
++  0x6Cu,0x70u,0x48u,0x50u,0xFDu,0xEDu,0xB9u,0xDAu,0x5Eu,0x15u,0x46u,0x57u,0xA7u,0x8Du,0x9Du,0x84u,
++  0x90u,0xD8u,0xABu,0x00u,0x8Cu,0xBCu,0xD3u,0x0Au,0xF7u,0xE4u,0x58u,0x05u,0xB8u,0xB3u,0x45u,0x06u,
++  0xD0u,0x2Cu,0x1Eu,0x8Fu,0xCAu,0x3Fu,0x0Fu,0x02u,0xC1u,0xAFu,0xBDu,0x03u,0x01u,0x13u,0x8Au,0x6Bu,
++  0x3Au,0x91u,0x11u,0x41u,0x4Fu,0x67u,0xDCu,0xEAu,0x97u,0xF2u,0xCFu,0xCEu,0xF0u,0xB4u,0xE6u,0x73u,
++  0x96u,0xACu,0x74u,0x22u,0xE7u,0xADu,0x35u,0x85u,0xE2u,0xF9u,0x37u,0xE8u,0x1Cu,0x75u,0xDFu,0x6Eu,
++  0x47u,0xF1u,0x1Au,0x71u,0x1Du,0x29u,0xC5u,0x89u,0x6Fu,0xB7u,0x62u,0x0Eu,0xAAu,0x18u,0xBEu,0x1Bu,
++  0xFCu,0x56u,0x3Eu,0x4Bu,0xC6u,0xD2u,0x79u,0x20u,0x9Au,0xDBu,0xC0u,0xFEu,0x78u,0xCDu,0x5Au,0xF4u,
++  0x1Fu,0xDDu,0xA8u,0x33u,0x88u,0x07u,0xC7u,0x31u,0xB1u,0x12u,0x10u,0x59u,0x27u,0x80u,0xECu,0x5Fu,
++  0x60u,0x51u,0x7Fu,0xA9u,0x19u,0xB5u,0x4Au,0x0Du,0x2Du,0xE5u,0x7Au,0x9Fu,0x93u,0xC9u,0x9Cu,0xEFu,
++  0xA0u,0xE0u,0x3Bu,0x4Du,0xAEu,0x2Au,0xF5u,0xB0u,0xC8u,0xEBu,0xBBu,0x3Cu,0x83u,0x53u,0x99u,0x61u,
++  0x17u,0x2Bu,0x04u,0x7Eu,0xBAu,0x77u,0xD6u,0x26u,0xE1u,0x69u,0x14u,0x63u,0x55u,0x21u,0x0Cu,0x7Du
++};
++
++static inline CSM_U8 AesGfMul(CSM_U8 A, CSM_U8 B) {
++  CSM_U8 P = 0u;
++  for (CSM_U32 I = 0u; I < 8u; I++) {
++    if (B & 1u) P ^= A;
++    CSM_U8 Hi = A & 0x80u;
++    A = (CSM_U8)(A << 1);
++    if (Hi) A ^= 0x1Bu;
++    B >>= 1;
++  }
++  return P;
++}
++
++static CSM_XMM AesMixColumns(CSM_XMM In) {
++  CSM_XMM Out;
++  for (CSM_U32 C = 0u; C < 4u; C++) {
++    CSM_U8 s0 = In.U8[C * 4u + 0u];
++    CSM_U8 s1 = In.U8[C * 4u + 1u];
++    CSM_U8 s2 = In.U8[C * 4u + 2u];
++    CSM_U8 s3 = In.U8[C * 4u + 3u];
++    Out.U8[C * 4u + 0u] = (CSM_U8)(AesGfMul(s0, 2u) ^ AesGfMul(s1, 3u) ^ s2 ^ s3);
++    Out.U8[C * 4u + 1u] = (CSM_U8)(s0 ^ AesGfMul(s1, 2u) ^ AesGfMul(s2, 3u) ^ s3);
++    Out.U8[C * 4u + 2u] = (CSM_U8)(s0 ^ s1 ^ AesGfMul(s2, 2u) ^ AesGfMul(s3, 3u));
++    Out.U8[C * 4u + 3u] = (CSM_U8)(AesGfMul(s0, 3u) ^ s1 ^ s2 ^ AesGfMul(s3, 2u));
++  }
++  return Out;
++}
++
++static CSM_XMM AesInvMixColumns(CSM_XMM In) {
++  CSM_XMM Out;
++  for (CSM_U32 C = 0u; C < 4u; C++) {
++    CSM_U8 s0 = In.U8[C * 4u + 0u];
++    CSM_U8 s1 = In.U8[C * 4u + 1u];
++    CSM_U8 s2 = In.U8[C * 4u + 2u];
++    CSM_U8 s3 = In.U8[C * 4u + 3u];
++    Out.U8[C * 4u + 0u] = (CSM_U8)(AesGfMul(s0, 14u) ^ AesGfMul(s1, 11u) ^ AesGfMul(s2, 13u) ^ AesGfMul(s3, 9u));
++    Out.U8[C * 4u + 1u] = (CSM_U8)(AesGfMul(s0, 9u)  ^ AesGfMul(s1, 14u) ^ AesGfMul(s2, 11u) ^ AesGfMul(s3, 13u));
++    Out.U8[C * 4u + 2u] = (CSM_U8)(AesGfMul(s0, 13u) ^ AesGfMul(s1, 9u)  ^ AesGfMul(s2, 14u) ^ AesGfMul(s3, 11u));
++    Out.U8[C * 4u + 3u] = (CSM_U8)(AesGfMul(s0, 11u) ^ AesGfMul(s1, 13u) ^ AesGfMul(s2, 9u)  ^ AesGfMul(s3, 14u));
++  }
++  return Out;
++}
++
++static CSM_XMM AesShiftRowsSubBytes(CSM_XMM In) {
++  CSM_XMM Out;
++  for (CSM_U32 C = 0u; C < 4u; C++) {
++    for (CSM_U32 R = 0u; R < 4u; R++) {
++      Out.U8[C * 4u + R] = kAesSbox[In.U8[((C + R) & 3u) * 4u + R]];
++    }
++  }
++  return Out;
++}
++
++static CSM_XMM AesInvShiftRowsInvSubBytes(CSM_XMM In) {
++  CSM_XMM Out;
++  for (CSM_U32 C = 0u; C < 4u; C++) {
++    for (CSM_U32 R = 0u; R < 4u; R++) {
++      Out.U8[C * 4u + R] = kAesInvSbox[In.U8[((C - R) & 3u) * 4u + R]];
++    }
++  }
++  return Out;
++}
++
++static inline CSM_XMM CsmAesEnc(CSM_XMM State, CSM_XMM Key, CSM_BOOL IsLast) {
++  CSM_XMM T = AesShiftRowsSubBytes(State);
++  if (!IsLast) T = AesMixColumns(T);
++  T.U64[0] ^= Key.U64[0];
++  T.U64[1] ^= Key.U64[1];
++  return T;
++}
++
++static inline CSM_XMM CsmAesDec(CSM_XMM State, CSM_XMM Key, CSM_BOOL IsLast) {
++  CSM_XMM T = AesInvShiftRowsInvSubBytes(State);
++  if (!IsLast) T = AesInvMixColumns(T);
++  T.U64[0] ^= Key.U64[0];
++  T.U64[1] ^= Key.U64[1];
++  return T;
++}
++
++static CSM_XMM CsmAesKeygenAssist(CSM_XMM Src, CSM_U8 Rcon) {
++  CSM_U32 W1 = ((CSM_U32)kAesSbox[Src.U8[4]])        | ((CSM_U32)kAesSbox[Src.U8[5]] << 8) |
++               ((CSM_U32)kAesSbox[Src.U8[6]] << 16)  | ((CSM_U32)kAesSbox[Src.U8[7]] << 24);
++  CSM_U32 W3 = ((CSM_U32)kAesSbox[Src.U8[12]])       | ((CSM_U32)kAesSbox[Src.U8[13]] << 8) |
++               ((CSM_U32)kAesSbox[Src.U8[14]] << 16) | ((CSM_U32)kAesSbox[Src.U8[15]] << 24);
++  CSM_XMM Out;
++  Out.U32[0] = W1;
++  Out.U32[1] = ((W1 >> 8) | (W1 << 24)) ^ (CSM_U32)Rcon;
++  Out.U32[2] = W3;
++  Out.U32[3] = ((W3 >> 8) | (W3 << 24)) ^ (CSM_U32)Rcon;
++  return Out;
++}
++
++static CSM_XMM CsmPclmulqdq(CSM_XMM A, CSM_XMM B, CSM_U8 Imm) {
++  CSM_U64 X = (Imm & 0x01u) ? A.U64[1] : A.U64[0];
++  CSM_U64 Y = (Imm & 0x10u) ? B.U64[1] : B.U64[0];
++  CSM_U64 Lo = 0ULL, Hi = 0ULL;
++  for (CSM_U32 I = 0u; I < 64u; I++) {
++    if ((Y >> I) & 1ULL) {
++      Lo ^= (X << I);
++      if (I > 0u) Hi ^= (X >> (64u - I));
++    }
++  }
++  CSM_XMM Out;
++  Out.U64[0] = Lo;
++  Out.U64[1] = Hi;
++  return Out;
++}
++
++static inline CSM_U32 ShaRol32(CSM_U32 V, CSM_U32 S) {
++  return (V << S) | (V >> (32u - S));
++}
++
++static inline CSM_U32 ShaRor32(CSM_U32 V, CSM_U32 S) {
++  return (V >> S) | (V << (32u - S));
++}
++
++static CSM_XMM CsmSha1Rnds4(CSM_XMM Dst, CSM_XMM Src, CSM_U8 Imm) {
++  static const CSM_U32 kSha1K[4] = { 0x5A827999u, 0x6ED9EBA1u, 0x8F1BBCDCu, 0xCA62C1D6u };
++  CSM_U32 Func = Imm & 3u;
++  CSM_U32 K = kSha1K[Func];
++  CSM_U32 A = Dst.U32[3], B = Dst.U32[2], C = Dst.U32[1], D = Dst.U32[0], E = 0u;
++  CSM_U32 W[4] = { Src.U32[3], Src.U32[2], Src.U32[1], Src.U32[0] };
++  for (CSM_U32 I = 0u; I < 4u; I++) {
++    CSM_U32 F;
++    if (Func == 0u)      F = (B & C) ^ ((~B) & D);
++    else if (Func == 2u) F = (B & C) ^ (B & D) ^ (C & D);
++    else                 F = B ^ C ^ D;
++    CSM_U32 NextA = F + ShaRol32(A, 5u) + W[I] + E + K;
++    E = D;
++    D = C;
++    C = ShaRol32(B, 30u);
++    B = A;
++    A = NextA;
++  }
++  CSM_XMM Out;
++  Out.U32[3] = A; Out.U32[2] = B; Out.U32[1] = C; Out.U32[0] = D;
++  return Out;
++}
++
++static CSM_XMM CsmSha256Rnds2(CSM_XMM Dst, CSM_XMM Src, CSM_XMM Xmm0) {
++  CSM_U32 A = Src.U32[3], B = Src.U32[2], E = Src.U32[1], F = Src.U32[0];
++  CSM_U32 C = Dst.U32[3], D = Dst.U32[2], G = Dst.U32[1], H = Dst.U32[0];
++  CSM_U32 Wk[2] = { Xmm0.U32[0], Xmm0.U32[1] };
++  for (CSM_U32 I = 0u; I < 2u; I++) {
++    CSM_U32 Ch  = (E & F) ^ ((~E) & G);
++    CSM_U32 Maj = (A & B) ^ (A & C) ^ (B & C);
++    CSM_U32 S1  = ShaRor32(E, 6u) ^ ShaRor32(E, 11u) ^ ShaRor32(E, 25u);
++    CSM_U32 S0  = ShaRor32(A, 2u) ^ ShaRor32(A, 13u) ^ ShaRor32(A, 22u);
++    CSM_U32 T1  = H + S1 + Ch + Wk[I];
++    CSM_U32 T2  = S0 + Maj;
++    H = G; G = F; F = E; E = D + T1;
++    D = C; C = B; B = A; A = T1 + T2;
++  }
++  CSM_XMM Out;
++  Out.U32[3] = A; Out.U32[2] = B; Out.U32[1] = E; Out.U32[0] = F;
++  return Out;
++}
++
++// ---------------------------------------------------------------------------
++// 3-Byte Opcodes: 0F 38 xx (SSSE3 / SSE4.1 / AES-NI / SHA-NI) & 0F 3A xx
+ // ---------------------------------------------------------------------------
+ 
+ static CSM_BOOL SseExec0F38(CSM_MACHINE *M, CSM_U8 Pfx, CSM_U8 Op3,
+@@ -2151,6 +2350,68 @@ static CSM_BOOL SseExec0F38(CSM_MACHINE *M, CSM_U8 Pfx, CSM_U8 Op3,
+   if (!SseDecodeModRm(M, CurRip, AddrSize, Rex, SegOvr, &Mrm)) return CSM_FALSE;
+   CSM_U64 NextRip = *CurRip;
+ 
++  // SHA-NI (NP 0F 38 C8..CD: always 128-bit XMM, no 66/F2/F3 prefix!)
++  if (Pfx == 0x00u && Op3 >= 0xC8u && Op3 <= 0xCDu) {
++    CSM_XMM A = Cpu->Xmm[Mrm.Reg], B, R;
++    if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16, &B)) return CSM_FALSE;
++    switch (Op3) {
++      case 0xC8:  // SHA1NEXTE
++        R = B;
++        R.U32[3] = B.U32[3] + ShaRol32(A.U32[3], 30u);
++        break;
++      case 0xC9:  // SHA1MSG1
++        R.U32[3] = A.U32[3] ^ A.U32[1];
++        R.U32[2] = A.U32[2] ^ A.U32[0];
++        R.U32[1] = A.U32[1] ^ B.U32[3];
++        R.U32[0] = A.U32[0] ^ B.U32[2];
++        break;
++      case 0xCA: {  // SHA1MSG2
++        CSM_U32 E16 = ShaRol32(A.U32[3] ^ B.U32[2], 1u);
++        CSM_U32 E17 = ShaRol32(A.U32[2] ^ B.U32[1], 1u);
++        CSM_U32 E18 = ShaRol32(A.U32[1] ^ B.U32[0], 1u);
++        CSM_U32 E19 = ShaRol32(A.U32[0] ^ E16,      1u);
++        R.U32[3] = E16; R.U32[2] = E17; R.U32[1] = E18; R.U32[0] = E19;
++        break;
++      }
++      case 0xCB:  // SHA256RNDS2 (implicit XMM0)
++        R = CsmSha256Rnds2(A, B, Cpu->Xmm[0]);
++        break;
++      case 0xCC: {  // SHA256MSG1
++        CSM_U32 W[5] = { A.U32[0], A.U32[1], A.U32[2], A.U32[3], B.U32[0] };
++        for (CSM_U32 I = 0u; I < 4u; I++) {
++          CSM_U32 S0 = ShaRor32(W[I + 1u], 7u) ^ ShaRor32(W[I + 1u], 18u) ^ (W[I + 1u] >> 3);
++          R.U32[I] = W[I] + S0;
++        }
++        break;
++      }
++      default: {  // 0xCD: SHA256MSG2
++        CSM_U32 W16 = A.U32[0] + (ShaRor32(B.U32[2], 17u) ^ ShaRor32(B.U32[2], 19u) ^ (B.U32[2] >> 10));
++        CSM_U32 W17 = A.U32[1] + (ShaRor32(B.U32[3], 17u) ^ ShaRor32(B.U32[3], 19u) ^ (B.U32[3] >> 10));
++        CSM_U32 W18 = A.U32[2] + (ShaRor32(W16,      17u) ^ ShaRor32(W16,      19u) ^ (W16 >> 10));
++        CSM_U32 W19 = A.U32[3] + (ShaRor32(W17,      17u) ^ ShaRor32(W17,      19u) ^ (W17 >> 10));
++        R.U32[0] = W16; R.U32[1] = W17; R.U32[2] = W18; R.U32[3] = W19;
++        break;
++      }
++    }
++    Cpu->Xmm[Mrm.Reg] = R;
++    return CSM_TRUE;
++  }
++
++  // AES-NI (66 0F 38 DB..DF)
++  if (Pfx == 0x66u && Op3 >= 0xDBu && Op3 <= 0xDFu) {
++    CSM_XMM A = Cpu->Xmm[Mrm.Reg], B, R;
++    if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16, &B)) return CSM_FALSE;
++    switch (Op3) {
++      case 0xDB: R = AesInvMixColumns(B);            break; // AESIMC
++      case 0xDC: R = CsmAesEnc(A, B, CSM_FALSE);     break; // AESENC
++      case 0xDD: R = CsmAesEnc(A, B, CSM_TRUE);      break; // AESENCLAST
++      case 0xDE: R = CsmAesDec(A, B, CSM_FALSE);     break; // AESDEC
++      default:   R = CsmAesDec(A, B, CSM_TRUE);      break; // AESDECLAST
++    }
++    Cpu->Xmm[Mrm.Reg] = R;
++    return CSM_TRUE;
++  }
++
+   // PMOVSX* (0x20..0x25) & PMOVZX* (0x30..0x35) with exact partial memory reads
+   if (Pfx == 0x66u && ((Op3 >= 0x20u && Op3 <= 0x25u) || (Op3 >= 0x30u && Op3 <= 0x35u))) {
+     CSM_BOOL ZeroExt = (Op3 >= 0x30u);
+@@ -2446,6 +2707,14 @@ static CSM_BOOL SseExec0F3A(CSM_MACHINE *M, CSM_U8 Pfx, CSM_U8 Op3,
+     return CSM_FALSE;
+   }
+ 
++  // SHA1RNDS4 (NP 0F 3A CC imm8)
++  if (Pfx == 0x00u && Op3 == 0xCCu) {
++    CSM_XMM A = Cpu->Xmm[Mrm.Reg], B;
++    if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16, &B)) return CSM_FALSE;
++    Cpu->Xmm[Mrm.Reg] = CsmSha1Rnds4(A, B, Imm);
++    return CSM_TRUE;
++  }
++
+   if (Pfx != 0x66u) {
+     CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
+     return CSM_FALSE;
+@@ -2597,6 +2866,18 @@ static CSM_BOOL SseExec0F3A(CSM_MACHINE *M, CSM_U8 Pfx, CSM_U8 Op3,
+       Cpu->Xmm[Mrm.Reg] = R;
+       return CSM_TRUE;
+     }
++    case 0x44: {  // PCLMULQDQ
++      CSM_XMM A = Cpu->Xmm[Mrm.Reg], B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16, &B)) return CSM_FALSE;
++      Cpu->Xmm[Mrm.Reg] = CsmPclmulqdq(A, B, Imm);
++      return CSM_TRUE;
++    }
++    case 0xDF: {  // AESKEYGENASSIST
++      CSM_XMM B;
++      if (!SseReadXmmRm(M, &Mrm, NextRip, AddrSize, 16, &B)) return CSM_FALSE;
++      Cpu->Xmm[Mrm.Reg] = CsmAesKeygenAssist(B, Imm);
++      return CSM_TRUE;
++    }
+     case 0x60:  // PCMPESTRM
+     case 0x61:  // PCMPESTRI
+     case 0x62:  // PCMPISTRM
+-- 
+2.54.0 (Apple Git-157)
+
